@@ -17,6 +17,8 @@ constexpr int ComboCount = 5;
 constexpr float AttackFps = 18;
 constexpr float ComboWindow = 1.0f;     // Seconds to continue the combo before it restarts
 constexpr int AttackDamage = 20;
+constexpr float AttackLunge = 16;       // Each attack steps this far forward by itself
+constexpr float LungeFrom = 0.05f, LungeTo = 0.45f, LungeStop = 14;   // When it steps; stops this close to an enemy
 constexpr float AttackReach = 46, AttackHeight = 27;
 constexpr float HitFrom = 0.25f, HitTo = 0.85f;   // Part of each attack that can hurt
 
@@ -41,6 +43,12 @@ float dashDistance(float frame) {
     for (int i = 0; i < DashFrames && frame > i; i++)
         total += dashStep[i]*std::min(frame - i, 1.0f);
     return total*SpriteScale;
+}
+
+// Part of the attack step finished at this point of the attack (0..1), eased
+float lungeProgress(float t) {
+    t = std::max(0.f, std::min((t - LungeFrom)/(LungeTo - LungeFrom), 1.f));
+    return t*t*(3 - 2*t);
 }
 
 class Enjin final : public Character {
@@ -71,6 +79,13 @@ class Enjin final : public Character {
         int dir = heldDirection();
         if (dir) facing = dir;          // Can turn around between two attacks
         enter(State::Attack);
+    }
+    bool enemyAhead(float x, const std::vector<Enemy>& enemies) const {
+        for (const Enemy& e : enemies) {
+            float forward = (e.x - x)*facing;
+            if (e.hp > 0 && forward >= 0 && forward < LungeStop) return true;
+        }
+        return false;
     }
     void hitEnemies(const Player& p, std::vector<Enemy>& enemies) {
         float t = stateTime*AttackFps/attackFrames();
@@ -122,7 +137,7 @@ public:
         }
         bool grounded = p.position.y >= GroundY;
 
-        // The dash and the last attack's leap replace the standard movement
+        // The dash and the attacks replace the standard movement
         if (state == State::Dash) {
             float f = DashStart + stateTime*DashFps;
             float from = std::max(float(DashStart), f - dt*DashFps);
@@ -131,6 +146,12 @@ public:
         }
         float f = stateTime*AttackFps;
         hopping = state == State::Attack && comboStep == ComboCount - 1 && f >= HopStart && f < HopEnd;
+        if (state == State::Attack) {       // No walking: each attack steps forward by itself
+            p.position.x = lastX;
+            float length = float(attackFrames());
+            if (comboStep != ComboCount - 1 && !enemyAhead(lastX, enemies))
+                p.position.x += facing*AttackLunge*(lungeProgress(f/length) - lungeProgress((f - dt*AttackFps)/length));
+        }
         if (hopping) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
         p.position.x = std::max(LeftEdge, std::min(p.position.x, RightEdge));
 

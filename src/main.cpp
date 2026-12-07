@@ -1,4 +1,5 @@
 #include "character.h"
+#include "rlgl.h"
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -106,11 +107,29 @@ void pier() {
     box(6,194,16,2,0xe4ad74);box(6,196,13,2,0xcc735b);box(6,198,9,2,0xcc735b);
 }
 
+// Hit feedback: works for every hero, triggered whenever an enemy loses HP.
+constexpr float HitStopTime=0.1f;                       // The whole game freezes this long
+constexpr float ShakeTime=0.2f, ShakeSize=4;            // Then the screen shakes
+constexpr float FlashTime=0.12f, CorpseTime=0.35f;      // White flash; how long a killed enemy stays visible
+constexpr float KnockSpeed=160, KnockDrag=10;           // Pushes an enemy about 16 pixels
+constexpr float WaveTime=0.32f, NumberTime=0.8f;
+struct Reaction { float age=10, push=0; };              // One per enemy; age = time since it was hit
+struct Wave { Vector2 pos; int dir; float age; };
+struct Spark { Vector2 pos, velocity; float life, maxLife; bool dust; };
+struct DamageNumber { Vector2 pos, velocity; int value; float age; };
+struct Impact {
+    float stop=0, shake=0;
+    std::vector<Reaction> reactions;
+    std::vector<Wave> waves;
+    std::vector<Spark> sparks;
+    std::vector<DamageNumber> numbers;
+};
 struct Arrow { Vector2 pos, velocity; };
 struct Arena {
     Player player;
     std::vector<Enemy> enemies{{false,416},{true,557}};
     std::vector<Arrow> arrows;
+    Impact impact;
 };
 bool sees(const Enemy& e,const Player& p,int layer) {
     return e.platform==layer && std::abs(e.x-p.position.x)<=(e.archer?BowSight:SwordSight)
@@ -186,6 +205,103 @@ void updateEnemies(Arena& a,float dt) {
     }),a.arrows.end());
 }
 
+float roll(int lo,int hi) { return float(GetRandomValue(lo,hi)); }
+void addImpact(Arena& a,size_t index,int damage) {
+    Impact& fx=a.impact;
+    const Enemy& e=a.enemies[index];
+    int dir=a.player.facing;
+    fx.stop=HitStopTime; fx.shake=ShakeTime;
+    fx.reactions[index].age=0;
+    fx.reactions[index].push=KnockSpeed*dir;
+    Vector2 hit{e.x-4*dir,Deck-18.f};
+    fx.waves.push_back({hit,dir,0});
+    for(int i=0;i<18;i++) {         // Sparks thrown out in every direction, stronger along the hit
+        float angle=(i*20+roll(-8,8))*DEG2RAD, speed=roll(90,190);
+        float life=roll(16,34)/100;
+        Vector2 v{std::cos(angle)*speed+60*dir,std::sin(angle)*speed};
+        fx.sparks.push_back({{hit.x+v.x*0.12f,hit.y+v.y*0.12f},v,life,life,false});
+    }
+    for(int i=0;i<10;i++) {         // Dust swept along the planks by the shockwave
+        float life=roll(25,45)/100;
+        fx.sparks.push_back({{e.x,Deck-1.f},{(i%2?1:-1)*roll(40,130),-roll(4,30)},life,life,true});
+    }
+    fx.numbers.push_back({{e.x,Deck-44.f},{dir*roll(15,35),-105},damage,0});
+}
+// Compares enemy HP with the values from before the hero acted.
+bool detectHits(Arena& a,const std::vector<int>& before) {
+    bool any=false;
+    for(size_t i=0;i<a.enemies.size();i++) {
+        int damage=before[i]-a.enemies[i].hp;
+        if(damage>0) { addImpact(a,i,damage); any=true; }
+    }
+    return any;
+}
+void updateImpact(Arena& a,float dt) {
+    Impact& fx=a.impact;
+    for(size_t i=0;i<a.enemies.size();i++) {
+        Reaction& r=fx.reactions[i];
+        r.age+=dt;
+        a.enemies[i].x=bound(a.enemies[i].x+r.push*dt,Left,Right);
+        r.push*=std::exp(-KnockDrag*dt);
+    }
+    if(dt>0) fx.shake=std::max(0.f,fx.shake-dt);
+    for(Wave& w:fx.waves) w.age+=dt;
+    for(Spark& s:fx.sparks) {
+        s.life-=dt;
+        s.pos.x+=s.velocity.x*dt; s.pos.y=std::min(s.pos.y+s.velocity.y*dt,Deck-1.f);
+        float drag=std::exp(-5*dt);
+        s.velocity.x*=drag; s.velocity.y*=drag;
+    }
+    for(DamageNumber& n:fx.numbers) {
+        n.age+=dt; n.velocity.y+=240*dt;
+        n.pos.x+=n.velocity.x*dt; n.pos.y+=n.velocity.y*dt;
+    }
+    fx.waves.erase(std::remove_if(fx.waves.begin(),fx.waves.end(),[](const Wave& w){return w.age>=WaveTime;}),fx.waves.end());
+    fx.sparks.erase(std::remove_if(fx.sparks.begin(),fx.sparks.end(),[](const Spark& s){return s.life<=0;}),fx.sparks.end());
+    fx.numbers.erase(std::remove_if(fx.numbers.begin(),fx.numbers.end(),[](const DamageNumber& n){return n.age>=NumberTime;}),fx.numbers.end());
+}
+void drawImpact(const Impact& fx) {
+    for(const Wave& w:fx.waves) {
+        float t=w.age/WaveTime, grow=1-(1-t)*(1-t)*(1-t), fade=1-t;
+        if(w.age<0.06f) DrawCircleV(w.pos,6-w.age*90,WHITE);
+        // Round blast, then a wide crescent racing ahead along the hit
+        float r=19+30*grow, thick=5*fade;
+        DrawRing(w.pos,r-thick,r,0,360,64,Fade(ink(0xffb25e),0.8f*fade));
+        DrawRing(w.pos,r-thick*0.45f,r,0,360,64,Fade(WHITE,0.95f*fade));
+        float front=26+52*grow, middle=w.dir>0?0.f:180.f;
+        for(int i=-13;i<13;i++) {       // Thick in the middle, sharp at both tips
+            float edge=9*fade*std::cos((i+0.5f)/13*PI/2), from=middle+i*5;
+            DrawRing(w.pos,front-edge,front,from,from+5,2,Fade(ink(0xff8a4a),0.75f*fade));
+            DrawRing(w.pos,front-edge*0.4f,front,from,from+5,2,Fade(ink(0xfff3d0),fade));
+        }
+    }
+    for(const Spark& s:fx.sparks) {
+        float t=s.life/s.maxLife;
+        if(s.dust) DrawCircleV(s.pos,3.5f-2*t,Fade(ink(0xf0dcbc),0.7f*t));
+        else DrawLineEx({s.pos.x-s.velocity.x*0.05f,s.pos.y-s.velocity.y*0.05f},s.pos,0.6f+1.2f*t,Fade(ink(0xfff0b8),t));
+    }
+    for(const DamageNumber& n:fx.numbers) {
+        const char* text=TextFormat("%d",n.value);
+        float size=n.age<0.12f?24-n.age/0.12f*8:16;     // Pops in large, then settles
+        float alpha=std::min(1.f,(NumberTime-n.age)/0.25f);
+        Font font=GetFontDefault();
+        Vector2 area=MeasureTextEx(font,text,size,2);
+        Vector2 at{n.pos.x-area.x/2,n.pos.y-area.y/2};
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) if(x||y)
+            DrawTextEx(font,text,{at.x+x,at.y+y},size,2,Fade(ink(0x3a1420),alpha));
+        DrawTextEx(font,text,at,size,2,Fade(ink(0xffe066),alpha));
+    }
+}
+// Shakes the world; the slight zoom hides the picture edges while it moves.
+Camera2D shakenCamera(const Impact& fx) {
+    float size=fx.stop>0?0:ShakeSize*fx.shake/ShakeTime, t=fx.shake*100;
+    Camera2D camera{};
+    camera.target={W/2.f,H/2.f};
+    camera.zoom=RenderScale*(1+2*size/H);
+    camera.offset={(W/2.f+size*std::sin(t))*RenderScale,(H/2.f+size*std::sin(t*1.3f+1))*RenderScale};
+    return camera;
+}
+
 void meter(int x,int y,int width,int height,float amount,unsigned bright,unsigned dark) {
     box(x,y,width,height,0x162c39);box(x+1,y+1,width-2,height-2,dark);
     int fill=int((width-2)*bound(amount,0,100)/100);
@@ -209,28 +325,46 @@ void hud(const Player& p) {
 }
 
 struct SkeletonArt {
-    Texture2D frames[2][2]{};
+    Texture2D frames[2][2]{}, white[2][2]{};    // white: silhouettes for the hit flash
     bool load(){
         const char* names[]={"swordsman","archer"};
         const char* poses[]={"ready","attack"};
         bool ok=true;
         for(int i=0;i<2;i++) for(int j=0;j<2;j++) {
             std::string path=std::string(GetApplicationDirectory())+"resources/skeletons/"+names[i]+"_"+poses[j]+".png";
-            frames[i][j]=LoadTexture(path.c_str());
+            Image image=LoadImage(path.c_str());
+            frames[i][j]=LoadTextureFromImage(image);
+            ImageFormat(&image,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+            Color* pixels=static_cast<Color*>(image.data);
+            for(int k=0;pixels && k<image.width*image.height;k++) pixels[k].r=pixels[k].g=pixels[k].b=255;
+            white[i][j]=LoadTextureFromImage(image);
+            UnloadImage(image);
             ok=ok && frames[i][j].width==256 && frames[i][j].height==256;
         }
         return ok;
     }
-    void unload(){ for(auto& pair:frames) for(auto& t:pair) if(t.id) UnloadTexture(t); }
+    void unload(){ 
+        for(auto& pair:frames) for(auto& t:pair) if(t.id) UnloadTexture(t);
+        for(auto& pair:white) for(auto& t:pair) if(t.id) UnloadTexture(t);
+    }
 };
 
 void render(const Arena& a,const Character& hero,const SkeletonArt& art,float time) {
     scenery(time); pier();
-    for(const Enemy& e:a.enemies) if(e.hp>0) {
+    for(size_t i=0;i<a.enemies.size();i++) {
+        const Enemy& e=a.enemies[i];
+        float age=a.impact.reactions[i].age;
+        if(e.hp<=0 && age>=CorpseTime) continue;
         DrawEllipse(int(e.x),Deck-1,12,2,ink(0x735957));
         const Texture2D& frame=art.frames[e.archer][e.windup>0];
-        DrawTexturePro(frame,{0,0,e.facing<0?256.f:-256.f,256},{std::round(e.x)-32,Deck-48.f,64,64},{0,0},0,WHITE);
-        if(e.hp<60) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/60,0xe08a78,0x5b4752);
+        // Squashed by the blow, then wobbles back to shape around its feet
+        float squash=age<0.6f?0.38f*std::exp(-8*age)*std::cos(32*age):0;
+        float sx=1-squash, sy=1+squash*0.7f;
+        Rectangle source{0,0,e.facing<0?256.f:-256.f,256}, dest{std::round(e.x)-32*sx,Deck-48*sy,64*sx,64*sy};
+        float alpha=e.hp>0?1:1-age/CorpseTime;
+        DrawTexturePro(frame,source,dest,{0,0},0,Fade(WHITE,alpha));
+        if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
+        if(e.hp>0 && e.hp<60) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/60,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;
     DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
@@ -241,6 +375,10 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         DrawLineEx({arrow.pos.x-12*vx,arrow.pos.y-12*vy},arrow.pos,1,ink(0x5a4444));
         DrawCircleV(arrow.pos,2,ink(0xf9edbf));
     }
+    drawImpact(a.impact);
+}
+void overlay(const Arena& a) {
+    const Player& p=a.player;
     hud(p);
     if(!p.hp || std::none_of(a.enemies.begin(),a.enemies.end(),[](const Enemy& e){return e.hp>0;})){
         const char* message=p.hp?"Training complete":"You fell";
@@ -265,12 +403,11 @@ int main(int argc,char** argv) {
     if(!art.load()){art.unload(); CloseWindow(); return 1;}
     RenderTexture2D canvas=LoadRenderTexture(W*RenderScale,H*RenderScale);
     SetTextureFilter(canvas.texture,TEXTURE_FILTER_BILINEAR);
-    Camera2D camera{}; camera.zoom=RenderScale;
+    Camera2D uiCamera{}; uiCamera.zoom=RenderScale;
     Arena arena; std::unique_ptr<Character> hero(factory());
     float time=0;
     while(!WindowShouldClose()){
         float dt=std::min(GetFrameTime(),1.f/30);
-        time=std::fmod(time+dt,3600.f);
         if(IsKeyPressed(KEY_T)){ arena=Arena{}; hero.reset(factory()); }
         for(int i=0;i<4;i++) if(IsKeyPressed(KEY_ONE+i) && arena.player.hp>0) {
             CharacterFactory next=findHero(heroSlots[i]);
@@ -279,17 +416,31 @@ int main(int argc,char** argv) {
             arena.player.dashTime=0;                // A dash does not carry over to the new hero
             hero.reset(factory());
         }
+        // Hit stop: time stands still (step 0), but key presses and clicks are still read
+        Impact& fx=arena.impact;
+        fx.reactions.resize(arena.enemies.size());
+        float step=fx.stop>0?0:dt;
+        fx.stop=std::max(0.f,fx.stop-dt);
+        time=std::fmod(time+step,3600.f);
         if(arena.player.hp>0){
-            movePlayer(arena.player,dt);
-            hero->update(arena.player,arena.enemies,dt);
-            updateEnemies(arena,dt);
+            std::vector<int> before;
+            for(const Enemy& e:arena.enemies) before.push_back(e.hp);
+            movePlayer(arena.player,step);
+            hero->update(arena.player,arena.enemies,step);
+            if(detectHits(arena,before)) step=0;
+            updateEnemies(arena,step);
         }
+        updateImpact(arena,step);
         BeginTextureMode(canvas); ClearBackground(BLACK);
-        BeginMode2D(camera); render(arena,*hero,art,time); EndMode2D(); EndTextureMode();
+        BeginMode2D(shakenCamera(fx)); render(arena,*hero,art,time); EndMode2D();
+        BeginMode2D(uiCamera); overlay(arena); EndMode2D(); EndTextureMode();
         float scale=std::min(GetScreenWidth()/float(W),GetScreenHeight()/float(H));
         BeginDrawing(); ClearBackground(ink(0x1c2835));
+        // The finished picture is opaque: copy it as is, or see-through effects turn grey
+        rlDrawRenderBatchActive(); rlDisableColorBlend();
         DrawTexturePro(canvas.texture,{0,0,float(canvas.texture.width),-float(canvas.texture.height)},
             {(GetScreenWidth()-W*scale)/2,(GetScreenHeight()-H*scale)/2,W*scale,H*scale},{0,0},0,WHITE);
+        rlDrawRenderBatchActive(); rlEnableColorBlend();
         EndDrawing();
     }
     hero.reset(); art.unload(); UnloadRenderTexture(canvas); CloseWindow();
