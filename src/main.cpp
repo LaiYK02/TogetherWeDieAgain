@@ -5,14 +5,15 @@
 #include <string>
 
 namespace {
-constexpr int W = 640, H = 360, Deck = 264;
+// Game logic uses a 640x360 grid; everything is drawn RenderScale times larger (1920x1080).
+constexpr int W = 640, H = 360, Deck = 264, RenderScale = 3;
 constexpr float RestY = Deck - 22, Left = 17, Right = W - 17;
 constexpr int PierLayer = 0;
 constexpr float SwordSight = 155, BowSight = 218;
 float bound(float v, float lo, float hi) { return std::max(lo, std::min(v, hi)); }
 Color ink(unsigned rgb) { return GetColor((rgb << 8) | 255); }
 void box(int x,int y,int w,int h,unsigned c) { DrawRectangle(x,y,w,h,ink(c)); }
-void stroke(int x,int y,int ex,int ey,unsigned c) { DrawLine(x,y,ex,ey,ink(c)); }
+void stroke(int x,int y,int ex,int ey,unsigned c) { DrawLineEx({x+.5f,y+.5f},{ex+.5f,ey+.5f},1,ink(c)); }
 unsigned hash(unsigned x) { x ^= x >> 16; x *= 0x7feb352du; return x ^ (x >> 15); }
 
 void cloud(int x,int y,int size) {
@@ -115,6 +116,13 @@ bool sees(const Enemy& e,const Player& p,int layer) {
     return e.platform==layer && std::abs(e.x-p.position.x)<=(e.archer?BowSight:SwordSight)
         && std::abs(p.position.y-RestY)<=50;
 }
+// Keys 1-4 pick these heroes. To add one, put its RegisterCharacter id in a free slot.
+const char* const heroSlots[]={"sorcerer_supreme","enjin",nullptr,nullptr};
+CharacterFactory findHero(const char* id) {
+    if(id) for(const auto& entry:characters())
+        if(std::strcmp(id,entry.id)==0) return entry.create;
+    return nullptr;
+}
 void hurt(Player& p,int damage) {
     if(p.invulnerable>0 || p.hp<=0) return;
     if(p.blocking && p.stamina>=10) { p.stamina-=10; return; }
@@ -191,10 +199,10 @@ void hud(const Player& p) {
     meter(16,24,117,7,p.hp,0xe27168,0x66444b);
     DrawText("MP",16,32,10,ink(0xb7daed));meter(38,34,95,5,p.mana,0x62b5da,0x405667);
     DrawText("ST",16,44,10,ink(0xf1d3a1));meter(38,46,95,5,p.stamina,0xe5b966,0x665b4c);
-    box(434,8,198,88,0x243444);box(434,8,3,88,0xcfa66c);
-    const char* keys[]={"A D","W / SPACE","S / SHIFT","LMB","RMB","Q E R F","T"};
-    const char* actions[]={"Move","Jump","Drop / Dash","Attack","Tap parry / Hold block","Skill slots","Reset training"};
-    for(int i=0;i<7;i++){
+    box(434,8,198,100,0x243444);box(434,8,3,100,0xcfa66c);
+    const char* keys[]={"A D","W / SPACE","S / SHIFT","LMB","RMB","Q E R F","1 2 3 4","T"};
+    const char* actions[]={"Move","Jump","Drop / Dash","Attack","Tap parry / Hold block","Skill slots","Switch hero","Reset training"};
+    for(int i=0;i<8;i++){
         DrawText(keys[i],442,13+12*i,10,ink(0xf5cc8b));
         DrawText(actions[i],505,13+12*i,10,ink(0xe0ebdf));
     }
@@ -227,10 +235,10 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
     const Player& p=a.player;
     DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
     hero.draw(p);
-    if(p.blocking || p.invulnerable>0) DrawCircleLines(int(p.position.x),int(p.position.y),13,ink(0xcff9f6));
+    if(p.blocking || p.invulnerable>0) DrawRing(p.position,12.5f,13.5f,0,360,48,ink(0xcff9f6));
     for(auto& arrow:a.arrows){
         float vx=arrow.velocity.x/170,vy=arrow.velocity.y/170;
-        DrawLineV({arrow.pos.x-12*vx,arrow.pos.y-12*vy},arrow.pos,ink(0x5a4444));
+        DrawLineEx({arrow.pos.x-12*vx,arrow.pos.y-12*vy},arrow.pos,1,ink(0x5a4444));
         DrawCircleV(arrow.pos,2,ink(0xf9edbf));
     }
     hud(p);
@@ -245,33 +253,42 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
 
 int main(int argc,char** argv) {
     const char* chosen=argc==3 && std::strcmp(argv[1],"--hero")==0?argv[2]:"sorcerer_supreme";
-    CharacterFactory factory=nullptr;
-    for(const auto& entry:characters()){
-        if(std::strcmp(chosen,entry.id)==0) { factory=entry.create; break; }
-    }
+    CharacterFactory factory=findHero(chosen);
     if(!factory) { TraceLog(LOG_ERROR,"Unknown hero: %s",chosen); return 1; }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    InitWindow(1280,720,"Together We Die Again | Saltwind Pier");
+    InitWindow(W*RenderScale,H*RenderScale,"Together We Die Again | Saltwind Pier");
     SetWindowMinSize(W,H); SetTargetFPS(60);
+    // A 1080p screen has no room for a title bar around 1920x1080: go borderless instead.
+    int monitor=GetCurrentMonitor();
+    if(GetMonitorWidth(monitor)<=W*RenderScale || GetMonitorHeight(monitor)<=H*RenderScale) ToggleBorderlessWindowed();
     SkeletonArt art;
     if(!art.load()){art.unload(); CloseWindow(); return 1;}
-    RenderTexture2D canvas=LoadRenderTexture(W,H);
-    SetTextureFilter(canvas.texture,TEXTURE_FILTER_POINT);
+    RenderTexture2D canvas=LoadRenderTexture(W*RenderScale,H*RenderScale);
+    SetTextureFilter(canvas.texture,TEXTURE_FILTER_BILINEAR);
+    Camera2D camera{}; camera.zoom=RenderScale;
     Arena arena; std::unique_ptr<Character> hero(factory());
     float time=0;
     while(!WindowShouldClose()){
         float dt=std::min(GetFrameTime(),1.f/30);
         time=std::fmod(time+dt,3600.f);
         if(IsKeyPressed(KEY_T)){ arena=Arena{}; hero.reset(factory()); }
+        for(int i=0;i<4;i++) if(IsKeyPressed(KEY_ONE+i) && arena.player.hp>0) {
+            CharacterFactory next=findHero(heroSlots[i]);
+            if(!next || next==factory) continue;    // Empty slot or already playing this hero
+            factory=next;
+            arena.player.dashTime=0;                // A dash does not carry over to the new hero
+            hero.reset(factory());
+        }
         if(arena.player.hp>0){
             movePlayer(arena.player,dt);
             hero->update(arena.player,arena.enemies,dt);
             updateEnemies(arena,dt);
         }
-        BeginTextureMode(canvas); ClearBackground(BLACK); render(arena,*hero,art,time); EndTextureMode();
+        BeginTextureMode(canvas); ClearBackground(BLACK);
+        BeginMode2D(camera); render(arena,*hero,art,time); EndMode2D(); EndTextureMode();
         float scale=std::min(GetScreenWidth()/float(W),GetScreenHeight()/float(H));
         BeginDrawing(); ClearBackground(ink(0x1c2835));
-        DrawTexturePro(canvas.texture,{0,0,float(W),-float(H)},
+        DrawTexturePro(canvas.texture,{0,0,float(canvas.texture.width),-float(canvas.texture.height)},
             {(GetScreenWidth()-W*scale)/2,(GetScreenHeight()-H*scale)/2,W*scale,H*scale},{0,0},0,WHITE);
         EndDrawing();
     }

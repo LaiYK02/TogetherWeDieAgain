@@ -1,0 +1,208 @@
+#include "character.h"
+#include <cmath>
+#include <string>
+
+// Enjin - oni samurai. Run with: main.exe --hero enjin
+// main.cpp owns walking, jumping, guarding and stamina; this file adds the sprites,
+// the 5-hit combo and Enjin's own dash on top of that.
+namespace {
+constexpr float FrameSize = 256;        // Every frame of every sheet is 256x256
+constexpr float SpriteScale = 0.375f;   // Sheet pixels -> game pixels
+constexpr float FootRow = 190;          // Row inside a frame where the feet stand
+constexpr float GroundY = 242;          // Player centre when standing on the pier
+constexpr float FootOffset = 22;        // Player centre -> pier surface
+constexpr float LeftEdge = 17, RightEdge = 623;
+
+constexpr int ComboCount = 5;
+constexpr float AttackFps = 18;
+constexpr float ComboWindow = 1.0f;     // Seconds to continue the combo before it restarts
+constexpr int AttackDamage = 20;
+constexpr float AttackReach = 46, AttackHeight = 27;
+constexpr float HitFrom = 0.25f, HitTo = 0.85f;   // Part of each attack that can hurt
+
+// Last attack: leaps forward between these frames
+constexpr float HopStart = 4, HopEnd = 11;
+constexpr float HopHeight = 90*SpriteScale, HopDistance = 180*SpriteScale;
+constexpr float HopFallSpeed = 900*SpriteScale;
+
+constexpr int DashFrames = 17, DashStart = 5;     // Skips the crouch so the dash bursts out at once
+constexpr float DashFps = 25;
+constexpr float DashCost = 22;                    // Stamina main.cpp charges per Shift press
+constexpr float DashHold = 0.05f;                 // Kept in Player::dashTime while dashing
+
+constexpr float JumpSpeed = 222, LandTime = 0.12f;
+enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
+enum class State { Idle, Walk, Air, Land, Attack, Dash };
+
+// Pixels travelled during each dash frame: slow in, burst, slow out
+const float dashStep[DashFrames] = {0,0,0,0,-2,36,110,120,62,20,8,3,0,0,0,0,0};
+float dashDistance(float frame) {
+    float total = 0;
+    for (int i = 0; i < DashFrames && frame > i; i++)
+        total += dashStep[i]*std::min(frame - i, 1.0f);
+    return total*SpriteScale;
+}
+
+class Enjin final : public Character {
+    Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
+    State state = State::Idle;
+    float stateTime = 0, comboTime = ComboWindow, hop = 0;
+    int comboStep = 0, nextCombo = 0, facing = 1;
+    bool queued = false, dashKeepsCombo = false, hopping = false;
+    float lastX = 0, lastY = GroundY;
+    std::vector<bool> struck;           // Enemies already hit by the current attack
+
+    static Texture2D load(const char* name) {
+        std::string path = std::string(GetApplicationDirectory()) + "resources/enjin/enjin_" + name + ".png";
+        Texture2D t = LoadTexture(path.c_str());
+        if (t.id) { GenTextureMipmaps(&t); SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR); }
+        return t;
+    }
+    void enter(State s) { state = s; stateTime = 0; }
+    int attackFrames() const { return std::max(1, attack[comboStep].width/int(FrameSize)); }
+    static int heldDirection() { return int(IsKeyDown(KEY_D)) - int(IsKeyDown(KEY_A)); }
+
+    void beginAttack() {
+        comboStep = nextCombo;
+        nextCombo = (nextCombo + 1)%ComboCount;
+        comboTime = 0;
+        queued = false;
+        struck.clear();
+        int dir = heldDirection();
+        if (dir) facing = dir;          // Can turn around between two attacks
+        enter(State::Attack);
+    }
+    void hitEnemies(const Player& p, std::vector<Enemy>& enemies) {
+        float t = stateTime*AttackFps/attackFrames();
+        if (t < HitFrom || t > HitTo || std::abs(p.position.y - GroundY) > AttackHeight) return;
+        struck.resize(enemies.size(), false);
+        for (size_t i = 0; i < enemies.size(); i++) {
+            Enemy& e = enemies[i];
+            float forward = (e.x - p.position.x)*facing;
+            if (struck[i] || e.hp <= 0 || forward < -8 || forward > AttackReach) continue;
+            struck[i] = true;
+            e.hp = std::max(0, e.hp - AttackDamage);
+        }
+    }
+
+public:
+    Enjin() {
+        idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
+        for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
+    }
+    ~Enjin() override {
+        for (const Texture2D& t : {idle, walk, jump, dash}) UnloadTexture(t);
+        for (const Texture2D& t : attack) UnloadTexture(t);
+    }
+    Enjin(const Enjin&) = delete;
+    Enjin& operator=(const Enjin&) = delete;
+
+    void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
+        stateTime += dt;
+        comboTime += dt;
+        int dir = heldDirection();
+        bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !p.blocking;
+
+        // main.cpp has just accepted a Shift press when dashTime is above our own hold value
+        if (p.dashTime > DashHold) {
+            if (state == State::Dash) p.stamina = std::min(100.f, p.stamina + DashCost);  // Already dashing: refund
+            else {
+                dashKeepsCombo = state == State::Attack;
+                queued = false;
+                if (dir) facing = dir;
+                lastX = p.position.x - 320*p.facing*dt;     // Undo the standard dash's first step
+                enter(State::Dash);
+            }
+        }
+
+        // An attack or dash that started on the ground stays on the ground
+        if ((state == State::Attack || state == State::Dash) && lastY >= GroundY) {
+            p.position.y = GroundY;
+            p.verticalSpeed = 0;
+        }
+        bool grounded = p.position.y >= GroundY;
+
+        // The dash and the last attack's leap replace the standard movement
+        if (state == State::Dash) {
+            float f = DashStart + stateTime*DashFps;
+            float from = std::max(float(DashStart), f - dt*DashFps);
+            p.position.x = lastX + facing*(dashDistance(f) - dashDistance(from));
+            if (dashKeepsCombo) comboTime = 0;              // The combo window starts after the dash
+        }
+        float f = stateTime*AttackFps;
+        hopping = state == State::Attack && comboStep == ComboCount - 1 && f >= HopStart && f < HopEnd;
+        if (hopping) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
+        p.position.x = std::max(LeftEdge, std::min(p.position.x, RightEdge));
+
+        if (comboTime > ComboWindow && !queued && state != State::Attack) nextCombo = 0;
+
+        switch (state) {
+            case State::Attack:
+            case State::Dash: {
+                if (click) queued = true;
+                float length = state == State::Attack ? attackFrames()/AttackFps : (DashFrames - DashStart)/DashFps;
+                if (state == State::Attack) hitEnemies(p, enemies);
+                if (stateTime >= length) {
+                    if (state == State::Dash) p.dashTime = 0;
+                    if (queued && grounded && !p.blocking) beginAttack();
+                    else { queued = false; enter(!grounded ? State::Air : dir ? State::Walk : State::Idle); }
+                }
+            } break;
+            case State::Air:
+                if (grounded) enter(State::Land);
+                break;
+            default:
+                if (!grounded) enter(State::Air);
+                else if (click) beginAttack();
+                else if (state != State::Land || stateTime >= LandTime) {
+                    State next = dir ? State::Walk : State::Idle;
+                    if (next != state) enter(next);
+                }
+        }
+
+        // Face the way the attack or dash goes; otherwise follow main.cpp
+        if (state == State::Attack || state == State::Dash) p.facing = facing;
+        else facing = p.facing;
+        if (state == State::Dash) p.dashTime = DashHold;    // No stamina regeneration while dashing
+
+        // Visual lift of the last attack; falls quickly if a dash interrupts it
+        float t = (stateTime*AttackFps - HopStart)/(HopEnd - HopStart);
+        if (state == State::Dash) hop = std::max(0.f, hop - HopFallSpeed*dt);
+        else hop = hopping && state == State::Attack && t > 0 && t < 1 ? 4*HopHeight*t*(1 - t) : 0;
+
+        lastX = p.position.x;
+        lastY = p.position.y;
+    }
+
+    void draw(const Player& p) const override {
+        const Texture2D* sheet = &idle;
+        int frame = 0;
+        switch (state) {
+            case State::Idle: frame = int(stateTime*6)%6; break;
+            case State::Walk: sheet = &walk; frame = int(stateTime*10)%6; break;
+            case State::Land: sheet = &jump; frame = JumpLand; break;
+            case State::Air:
+                sheet = &jump;
+                frame = p.verticalSpeed < -JumpSpeed*0.6f ? JumpTakeoff
+                      : p.verticalSpeed < -JumpSpeed*0.2f ? JumpRise
+                      : p.verticalSpeed <  JumpSpeed*0.2f ? JumpApex : JumpFall;
+                break;
+            case State::Dash:
+                sheet = &dash;
+                frame = std::min(DashStart + int(stateTime*DashFps), DashFrames - 1);
+                break;
+            case State::Attack:
+                sheet = &attack[comboStep];
+                frame = std::min(int(stateTime*AttackFps), attackFrames() - 1);
+                break;
+        }
+        // A negative source width flips the sprite horizontally
+        float size = FrameSize*SpriteScale;
+        Rectangle source{frame*FrameSize, 0, FrameSize*p.facing, FrameSize};
+        Rectangle dest{std::round((p.position.x - size/2)*3)/3,
+                       std::round((p.position.y + FootOffset - FootRow*SpriteScale - hop)*3)/3, size, size};
+        DrawTexturePro(*sheet, source, dest, {0, 0}, 0, WHITE);
+    }
+};
+RegisterCharacter<Enjin> registration("enjin");
+}
