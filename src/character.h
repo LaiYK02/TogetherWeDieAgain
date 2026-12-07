@@ -1,0 +1,40 @@
+#pragma once
+#include "raylib.h"
+#include <algorithm>
+#include <vector>
+
+// Logical pixels on the single training platform. The position is the orb centre.
+struct Player {
+    Vector2 position{70, 242};
+    float verticalSpeed = 0, dashTime = 0, guardTime = 0, invulnerable = 0;
+    int facing = 1, hp = 100;
+    float mana = 100, stamina = 100;
+    bool blocking = false;
+};
+
+struct Enemy {
+    bool archer;
+    float x, cooldown = 0, windup = 0;
+    int hp = 60, facing = -1, platform = 0;
+};
+
+// Add a .cpp beside main.cpp. Define a Character subclass and one file-local
+// RegisterCharacter<YourClass> object. Select it with main.exe --hero <id>.
+struct Character {
+
+    virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
+    virtual void draw(const Player&) const = 0;
+    virtual ~Character() = default;
+};
+using CharacterFactory = Character* (*)();
+struct CharacterEntry { const char* id; CharacterFactory create; };
+inline std::vector<CharacterEntry>& characters() {
+    static std::vector<CharacterEntry> registry;
+    return registry;
+}
+template<class T> struct RegisterCharacter {
+    explicit RegisterCharacter(const char* id) {
+        characters().push_back({id, []() -> Character* { return new T(); }});
+    }
+};
+
