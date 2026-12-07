@@ -281,6 +281,7 @@ void addImpact(Arena& a,size_t index,int damage) {
     Impact& fx=a.impact;
     const Enemy& e=a.enemies[index];
     int dir=a.player.facing;
+    if((e.x-a.player.position.x)*dir<-8) dir=-dir;      // Hit from behind the player: push it away, not through
     fx.stop=HitStopTime; fx.shake=ShakeTime;
     fx.reactions[index].age=0;
     fx.reactions[index].push=KnockSpeed*dir;

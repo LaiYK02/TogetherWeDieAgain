@@ -19,10 +19,23 @@ constexpr float ComboWindow = 1.0f;     // Seconds to continue the combo before 
 constexpr int AttackDamage = 20;
 constexpr float AttackLunge = 16;       // Each attack steps this far forward by itself
 constexpr float LungeFrom = 0.05f, LungeTo = 0.45f, LungeStop = 14;   // When it steps; stops this close to an enemy
-constexpr float AttackReach = 46, AttackHeight = 27;
-constexpr float HitFrom = 0.25f, HitTo = 0.85f;   // Part of each attack that can hurt
+constexpr float ChaseDistance = 16, ChaseSpeed = 160;   // Follows an enemy it knocks away, so the next hit lands too
+constexpr int ThrustAttack = 3;         // The 4th attack ends in a thrust that darts forward
+constexpr float ThrustDistance = 26, ThrustFrom = 9.5f, ThrustTo = 11.5f;   // In frames
+constexpr float AttackReach = 54, ThrustReach = 64, AttackHeight = 27;
 
-// Last attack: leaps forward between these frames
+// When each attack hurts, in frames counted from 0. Every row hits each enemy once.
+struct HitWindow { int attack, first, last; bool bothSides; float reach; };
+constexpr HitWindow hitWindows[] = {
+    {0,  2,  2, false, AttackReach}, {0,  4,  5, false, AttackReach}, {0,  8,  9, false, AttackReach},
+    {1,  3,  4, false, AttackReach},
+    {2,  3,  4, false, AttackReach}, {2,  8,  9, false, AttackReach},
+    {3,  2,  2, false, AttackReach}, {3, 10, 11, false, ThrustReach},
+    {4,  5,  8, true,  AttackReach}, {4, 11, 12, false, AttackReach},
+};
+
+// Last attack: steps back first, then leaps forward between these frames
+constexpr float BackstepDistance = 28, BackstepTo = 3.5f;
 constexpr float HopStart = 4, HopEnd = 11;
 constexpr float HopHeight = 90*SpriteScale, HopDistance = 180*SpriteScale;
 constexpr float HopFallSpeed = 900*SpriteScale;
@@ -52,24 +65,27 @@ float dashDistance(float frame) {
     return total*SpriteScale;
 }
 
-// Part of the attack step finished at this point of the attack (0..1), eased
-float lungeProgress(float t) {
-    t = std::max(0.f, std::min((t - LungeFrom)/(LungeTo - LungeFrom), 1.f));
+// Part of a step between from and to that is finished at t (0..1), eased
+float stepProgress(float t, float from, float to) {
+    t = std::max(0.f, std::min((t - from)/(to - from), 1.f));
     return t*t*(3 - 2*t);
 }
 
 class Enjin final : public Character {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
-    Texture2D guard{}, guardSwap[2]{}, perfect{};   // guardSwap[0]: left hand to right hand, [1]: back
+    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{};   // guardSwap[0]: left hand to right hand, [1]: back
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
     bool queued = false, dashKeepsCombo = false, hopping = false;
     int guardHand = 0, swapFrom = 0;    // 0 = left hand up, hilt to the left; 1 = right hand
     int seenBlocks = -1;                // Last Player::blockedHits; -1 = not read yet
-    float lastPerfect = 0;
+    float lastPerfect = 0, guardWalkTime = 0;
+    bool guardMoving = false;           // Walking with the sword raised
     float lastX = 0, lastY = GroundY;
-    std::vector<bool> struck;           // Enemies already hit by the current attack
+    int hitWindow = -1;                 // Row of hitWindows last in use
+    float chase = 0;                    // Distance left to follow a knocked back enemy
+    std::vector<bool> struck;           // Enemies already hit in that window
 
     static Texture2D load(const char* name) {
         std::string path = std::string(GetApplicationDirectory()) + "resources/enjin/enjin_" + name + ".png";
@@ -86,7 +102,8 @@ class Enjin final : public Character {
         nextCombo = (nextCombo + 1)%ComboCount;
         comboTime = 0;
         queued = false;
-        struck.clear();
+        hitWindow = -1;
+        chase = 0;
         int dir = heldDirection();
         if (dir) facing = dir;          // Can turn around between two attacks
         enter(State::Attack);
@@ -118,15 +135,23 @@ class Enjin final : public Character {
         return false;
     }
     void hitEnemies(const Player& p, std::vector<Enemy>& enemies) {
-        float t = stateTime*AttackFps/attackFrames();
-        if (t < HitFrom || t > HitTo || std::abs(p.position.y - GroundY) > AttackHeight) return;
-        struck.resize(enemies.size(), false);
+        if (std::abs(p.position.y - GroundY) > AttackHeight) return;
+        int frame = int(stateTime*AttackFps), now = -1, row = 0;
+        for (const HitWindow& w : hitWindows) {
+            if (w.attack == comboStep && frame >= w.first && frame <= w.last) now = row;
+            row++;
+        }
+        if (now < 0) return;
+        if (now != hitWindow) struck.assign(enemies.size(), false);
+        hitWindow = now;
+        const HitWindow& w = hitWindows[now];
         for (size_t i = 0; i < enemies.size(); i++) {
             Enemy& e = enemies[i];
             float forward = (e.x - p.position.x)*facing;
-            if (struck[i] || e.hp <= 0 || forward < -8 || forward > AttackReach) continue;
+            if (struck[i] || e.hp <= 0 || forward < (w.bothSides ? -w.reach : -8) || forward > w.reach) continue;
             struck[i] = true;
             e.hp = std::max(0, e.hp - AttackDamage);
+            chase = ChaseDistance;
         }
     }
 
@@ -135,10 +160,12 @@ public:
         idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
         guard = load("block"); perfect = load("perfect_block");
         guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
+        guardWalk[0] = load("block_walk_a"); guardWalk[1] = load("block_walk_b");
+        swapWalk[0] = load("block_a_to_b_walk"); swapWalk[1] = load("block_b_to_a_walk");
         for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], perfect}) UnloadTexture(t);
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect}) UnloadTexture(t);
         for (const Texture2D& t : attack) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
@@ -182,11 +209,21 @@ public:
         hopping = state == State::Attack && comboStep == ComboCount - 1 && f >= HopStart && f < HopEnd;
         if (state == State::Attack) {       // No walking: each attack steps forward by itself
             p.position.x = lastX;
-            float length = float(attackFrames());
-            if (comboStep != ComboCount - 1 && !enemyAhead(lastX, enemies))
-                p.position.x += facing*AttackLunge*(lungeProgress(f/length) - lungeProgress((f - dt*AttackFps)/length));
+            float prev = f - dt*AttackFps, move = 0;
+            if (comboStep == ComboCount - 1)    // Makes room for the leap
+                p.position.x -= facing*BackstepDistance*(stepProgress(f, 0, BackstepTo) - stepProgress(prev, 0, BackstepTo));
+            else {
+                float length = float(attackFrames());
+                move = AttackLunge*(stepProgress(f/length, LungeFrom, LungeTo) - stepProgress(prev/length, LungeFrom, LungeTo));
+                if (comboStep == ThrustAttack)
+                    move += ThrustDistance*(stepProgress(f, ThrustFrom, ThrustTo) - stepProgress(prev, ThrustFrom, ThrustTo));
+                float follow = std::min(chase, ChaseSpeed*dt);
+                chase -= follow;
+                move += follow;
+            }
+            if (!enemyAhead(lastX, enemies)) p.position.x += facing*move;
         }
-        if (hopping) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
+        if (hopping && !enemyAhead(lastX, enemies)) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
         p.position.x = std::max(LeftEdge, std::min(p.position.x, RightEdge));
 
         if (comboTime > ComboWindow && !queued && state != State::Attack) nextCombo = 0;
@@ -235,6 +272,9 @@ public:
                     if (next != state) enter(next);
                 }
         }
+
+        guardMoving = guarding() && dir && grounded;
+        guardWalkTime = guardMoving ? guardWalkTime + dt : 0;
 
         // Face the way the attack or dash goes; otherwise follow main.cpp
         if (state == State::Attack || state == State::Dash) p.facing = facing;
@@ -288,9 +328,18 @@ public:
                 frame = std::max(0, LowerFrames - 1 - int(stateTime*GuardFps));
                 break;
         }
+        // Walking moves the legs under the raised sword
+        int step = int(guardWalkTime*10)%6, row = 0;
+        if (guardMoving && state == State::GuardHit && frame < SwapFrames - 1) {
+            sheet = &swapWalk[swapFrom];    // One column per swap frame, one row per step
+            row = step;
+        } else if (guardMoving && (state == State::GuardHit || frame == RaiseFrames - 1)) {
+            sheet = &guardWalk[guardHand];
+            frame = step;
+        }
         // A negative source width flips the sprite horizontally
         float size = FrameSize*SpriteScale;
-        Rectangle source{frame*FrameSize, 0, FrameSize*p.facing, FrameSize};
+        Rectangle source{frame*FrameSize, row*FrameSize, FrameSize*p.facing, FrameSize};
         Rectangle dest{std::round((p.position.x - size/2)*3)/3,
                        std::round((p.position.y + FootOffset - FootRow*SpriteScale - hop)*3)/3, size, size};
         DrawTexturePro(*sheet, source, dest, {0, 0}, 0, WHITE);
