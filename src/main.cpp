@@ -1,3 +1,51 @@
+/*******************************************************************************************
+*   TOGETHER WE DIE AGAIN - TEAM NOTES (please read before you change anything)
+*
+*   1. WHERE DOES MY CODE GO?
+*      Ask: "Is this for EVERY hero, or only for MINE?"
+*        Every hero -> main.cpp               e.g. walking, jump, block, enemies, map, HUD,
+*                                                  hit stop, screen shake, damage numbers
+*        Only mine  -> src/<your_hero>.cpp    e.g. combo, Q/E/R/F skills, special dash,
+*                                                  sprites, damage and range of your attacks
+*      Never write "if the hero is X" in main.cpp. Put that in X's own file.
+*
+*   2. ADD A NEW HERO
+*      a. Create src/<your_hero>.cpp (directly in src/, subfolders are NOT compiled).
+*      b. Put your pictures in resources/<your_hero>/.
+*      c. Write a class from Character with update() and draw(), inside namespace { }.
+*         Shortest example: sorcerer_supreme.cpp. With sprites and combo: enjin.cpp.
+*      d. Register it at the bottom:  RegisterCharacter<MyHero> registration("my_hero");
+*      e. In main.cpp, put the same id in a nullptr slot of heroSlots[] (keys 1-4).
+*         1 = sorcerer_supreme, 2 = enjin, 3 and 4 = free
+*
+*   3. RULES FOR YOUR HERO FILE
+*      - Use the dt given to update() for all timers and movement, NOT GetFrameTime().
+*        dt is 0 during hit stop, so never divide by dt.
+*      - update() runs every frame after movePlayer(), but not while the player is dead.
+*        To change the normal movement, edit Player& p inside your own update().
+*      - To hurt an enemy just lower e.hp (not below 0). Freeze, shake, flash, knockback and
+*        damage number then happen by themselves. Hit each enemy once per attack.
+*      - Switching hero or pressing T deletes your object and makes a new one. Load textures
+*        in the constructor and unload them in the destructor, never in draw().
+*        HP, MP and stamina live in Player and are shared by all heroes.
+*      - Load files with GetApplicationDirectory() + "resources/...".
+*
+*   4. SIZES
+*      Game positions use a 640x360 grid, drawn 3x larger at 1920x1080 (RenderScale).
+*      Use 640x360 numbers everywhere. Lines: use DrawLineEx, DrawLine is too thin.
+*
+*   5. KEYS ALREADY USED BY EVERYONE
+*      A D move | W/Space jump | S fall faster | Left Shift dash | RMB block/parry
+*      1-4 switch hero | T reset | Esc quit
+*      Free for your hero: LMB (attack) and Q E R F (skills)
+*
+*   6. TEAMWORK
+*      - Do not edit another member's hero file without asking.
+*      - main.cpp and character.h affect everyone: tell the team first, keep changes small.
+*      - Pull before you start. Build and try ALL heroes (keys 1-4) before you push.
+*      - Do not commit .exe files (.gitignore already skips them).
+********************************************************************************************/
+
 #include "character.h"
 #include "rlgl.h"
 #include <cmath>
