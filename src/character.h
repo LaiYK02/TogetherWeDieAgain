@@ -16,10 +16,12 @@ struct Player {
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
 
+constexpr int EnemyMaxHp = 300;
 struct Enemy {
     bool archer;
     float x, cooldown = 0, windup = 0;
-    int hp = 60, facing = -1, platform = 0;
+    int hp = EnemyMaxHp, facing = -1, platform = 0;
+    float deadTime = 0;     // Time since it was killed
 };
 
 // Add a .cpp beside main.cpp. Define a Character subclass and one file-local

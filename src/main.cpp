@@ -60,6 +60,7 @@ constexpr int W = 640, H = 360, Deck = 264, RenderScale = 3;
 constexpr float RestY = Deck - 22, Left = 17, Right = W - 17;
 constexpr int PierLayer = 0;
 constexpr float SwordSight = 155, BowSight = 218;
+constexpr float RespawnTime = 2;    // A killed enemy comes back where it died after this long
 float bound(float v, float lo, float hi) { return std::max(lo, std::min(v, hi)); }
 Color ink(unsigned rgb) { return GetColor((rgb << 8) | 255); }
 void box(int x,int y,int w,int h,unsigned c) { DrawRectangle(x,y,w,h,ink(c)); }
@@ -238,7 +239,14 @@ void movePlayer(Player& p,float dt) {
 void updateEnemies(Arena& a,float dt) {
     Player& p=a.player;
     for(Enemy& e:a.enemies) {
-        if(e.hp<=0) continue;
+        if(e.hp<=0) {
+            e.deadTime+=dt;
+            if(e.deadTime>=RespawnTime) {
+                e.hp=EnemyMaxHp; e.deadTime=0; e.windup=0;
+                e.cooldown=0.5f;    // Does not attack the moment it appears
+            }
+            continue;
+        }
         e.cooldown=std::max(0.f,e.cooldown-dt);
         if(!sees(e,p,PierLayer)) { e.windup=0; continue; }
         float dx=p.position.x-e.x;
@@ -434,7 +442,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         float alpha=e.hp>0?1:1-age/CorpseTime;
         DrawTexturePro(frame,source,dest,{0,0},0,Fade(WHITE,alpha));
         if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
-        if(e.hp>0 && e.hp<60) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/60,0xe08a78,0x5b4752);
+        if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;
     DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
@@ -450,8 +458,8 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
 void overlay(const Arena& a) {
     const Player& p=a.player;
     hud(p);
-    if(!p.hp || std::none_of(a.enemies.begin(),a.enemies.end(),[](const Enemy& e){return e.hp>0;})){
-        const char* message=p.hp?"Training complete":"You fell";
+    if(!p.hp){
+        const char* message="You fell";
         box(225,146,190,45,0x243444);
         DrawText(message,(W-MeasureText(message,16))/2,152,16,ink(0xffdb9f));
         DrawText("Press T to train again",264,177,10,RAYWHITE);
