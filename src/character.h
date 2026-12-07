@@ -10,6 +10,9 @@ struct Player {
     int facing = 1, hp = 100;
     float mana = 100, stamina = 100;
     bool blocking = false;
+    float parryTime = 0;    // A hit taken while this is above 0 becomes a perfect block
+    float perfectTime = 0;  // Time left of a perfect block: this player is slowed and cannot be hurt
+    bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
 
 struct Enemy {

@@ -21,6 +21,7 @@
 *   3. RULES FOR YOUR HERO FILE
 *      - Use the dt given to update() for all timers and movement, NOT GetFrameTime().
 *        dt is 0 during hit stop, so never divide by dt.
+*        dt is smaller during your own perfect block, so your hero slows down by itself.
 *      - update() runs every frame after movePlayer(), but not while the player is dead.
 *        To change the normal movement, edit Player& p inside your own update().
 *      - To hurt an enemy just lower e.hp (not below 0). Freeze, shake, flash, knockback and
@@ -35,7 +36,7 @@
 *      Use 640x360 numbers everywhere. Lines: use DrawLineEx, DrawLine is too thin.
 *
 *   5. KEYS ALREADY USED BY EVERYONE
-*      A D move | W/Space jump | S fall faster | Left Shift dash | RMB block/parry
+*      A D move | W/Space jump | S fall faster | Left Shift dash (cannot be hit) | RMB tap: perfect block, hold: block
 *      1-4 switch hero | T reset | Esc quit
 *      Free for your hero: LMB (attack) and Q E R F (skills)
 *
@@ -190,8 +191,21 @@ CharacterFactory findHero(const char* id) {
         if(std::strcmp(id,entry.id)==0) return entry.create;
     return nullptr;
 }
+// Perfect block: tap RMB just before a hit lands. The slow motion belongs to that player and
+// everyone can see it; the shake and zoom are only in the local player's camera (viewCamera).
+constexpr float ParryWindow=0.2f, ParryCost=12;         // How long after the click a hit counts
+constexpr float PerfectTime=0.6f, PerfectSlow=0.25f;    // Player's speed during a perfect block
+constexpr float PerfectEaseIn=0.08f, PerfectEaseOut=0.25f;
+constexpr float PerfectZoom=0.35f, PerfectShake=5, PerfectShakeTime=0.25f;
+// 1 during a perfect block, easing back to 0 at its end
+float perfectAmount(const Player& p) {
+    float t=bound(p.perfectTime/PerfectEaseOut,0,1);
+    return t*t*(3-2*t);
+}
 void hurt(Player& p,int damage) {
-    if(p.invulnerable>0 || p.hp<=0) return;
+    if(p.hp<=0 || p.dodging() || p.perfectTime>0) return;
+    if(p.parryTime>0) { p.parryTime=0; p.perfectTime=PerfectTime; return; }
+    if(p.invulnerable>0) return;
     if(p.blocking && p.stamina>=10) { p.stamina-=10; return; }
     p.hp=std::max(0,p.hp-damage);
     p.invulnerable=0.42f;
@@ -200,9 +214,10 @@ void movePlayer(Player& p,float dt) {
     int direction=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
     if(p.dashTime<=0 && direction) p.facing=direction;
     if(IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) p.guardTime+=dt;
-    if(IsMouseButtonReleased(MOUSE_BUTTON_RIGHT)) {
-        if(p.guardTime<0.16f && p.stamina>=12) { p.invulnerable=0.24f; p.stamina-=12; }
-        p.guardTime=0;
+    if(IsMouseButtonReleased(MOUSE_BUTTON_RIGHT)) p.guardTime=0;
+    p.parryTime=std::max(0.f,p.parryTime-dt);
+    if(IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && p.stamina>=ParryCost) {
+        p.parryTime=ParryWindow; p.stamina-=ParryCost;
     }
     p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=0.16f && p.stamina>=10;
     if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22) {
@@ -240,11 +255,11 @@ void updateEnemies(Arena& a,float dt) {
             e.cooldown=e.archer?1.35f:0.88f;
         } else if(!e.archer && std::abs(dx)>26) {
             e.x=bound(e.x+e.facing*std::min(40*dt,std::abs(dx)-26),Left,Right);
-        } else if(e.cooldown<=0) e.windup=e.archer?0.55f:0.34f;
+        } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
     }
     for(Arrow& arrow:a.arrows) {
         arrow.pos.x+=arrow.velocity.x*dt; arrow.pos.y+=arrow.velocity.y*dt;
-        if(CheckCollisionCircles(arrow.pos,2,p.position,10)) {
+        if(!p.dodging() && CheckCollisionCircles(arrow.pos,2,p.position,10)) {
             hurt(p,8); arrow.pos.x=-20;
         }
     }
@@ -340,12 +355,19 @@ void drawImpact(const Impact& fx) {
         DrawTextEx(font,text,at,size,2,Fade(ink(0xffe066),alpha));
     }
 }
-// Shakes the world; the slight zoom hides the picture edges while it moves.
-Camera2D shakenCamera(const Impact& fx) {
-    float size=fx.stop>0?0:ShakeSize*fx.shake/ShakeTime, t=fx.shake*100;
+// The local player's view. Shakes the world; the slight zoom hides the picture edges while it
+// moves. A perfect block by this player also zooms in on them.
+Camera2D viewCamera(const Impact& fx,const Player& local) {
+    float since=PerfectTime-local.perfectTime;          // Time since the perfect block began
+    float focus=perfectAmount(local)*bound(since/PerfectEaseIn,0,1);
+    float jolt=local.perfectTime>0?PerfectShake*bound(1-since/PerfectShakeTime,0,1):0;
+    float size=fx.stop>0?0:std::max(ShakeSize*fx.shake/ShakeTime,jolt), t=(fx.shake+local.perfectTime)*100;
+    float zoom=(1+2*size/H)*(1+PerfectZoom*focus);
+    float halfW=(W/2.f+size)/zoom, halfH=(H/2.f+size)/zoom;     // Keeps the view inside the picture
     Camera2D camera{};
-    camera.target={W/2.f,H/2.f};
-    camera.zoom=RenderScale*(1+2*size/H);
+    camera.target={bound(W/2.f+(local.position.x-W/2.f)*focus,halfW,W-halfW),
+                   bound(H/2.f+(local.position.y-H/2.f)*focus,halfH,H-halfH)};
+    camera.zoom=RenderScale*zoom;
     camera.offset={(W/2.f+size*std::sin(t))*RenderScale,(H/2.f+size*std::sin(t*1.3f+1))*RenderScale};
     return camera;
 }
@@ -417,7 +439,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
     const Player& p=a.player;
     DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
     hero.draw(p);
-    if(p.blocking || p.invulnerable>0) DrawRing(p.position,12.5f,13.5f,0,360,48,ink(0xcff9f6));
+    if(p.blocking || p.invulnerable>0 || p.parryTime>0 || p.perfectTime>0) DrawRing(p.position,12.5f,13.5f,0,360,48,ink(0xcff9f6));
     for(auto& arrow:a.arrows){
         float vx=arrow.velocity.x/170,vy=arrow.velocity.y/170;
         DrawLineEx({arrow.pos.x-12*vx,arrow.pos.y-12*vy},arrow.pos,1,ink(0x5a4444));
@@ -473,14 +495,17 @@ int main(int argc,char** argv) {
         if(arena.player.hp>0){
             std::vector<int> before;
             for(const Enemy& e:arena.enemies) before.push_back(e.hp);
-            movePlayer(arena.player,step);
-            hero->update(arena.player,arena.enemies,step);
+            // A perfect block slows only the player who made it
+            float playerStep=step*(1-(1-PerfectSlow)*perfectAmount(arena.player));
+            arena.player.perfectTime=std::max(0.f,arena.player.perfectTime-step);
+            movePlayer(arena.player,playerStep);
+            hero->update(arena.player,arena.enemies,playerStep);
             if(detectHits(arena,before)) step=0;
             updateEnemies(arena,step);
         }
         updateImpact(arena,step);
         BeginTextureMode(canvas); ClearBackground(BLACK);
-        BeginMode2D(shakenCamera(fx)); render(arena,*hero,art,time); EndMode2D();
+        BeginMode2D(viewCamera(fx,arena.player)); render(arena,*hero,art,time); EndMode2D();
         BeginMode2D(uiCamera); overlay(arena); EndMode2D(); EndTextureMode();
         float scale=std::min(GetScreenWidth()/float(W),GetScreenHeight()/float(H));
         BeginDrawing(); ClearBackground(ink(0x1c2835));
