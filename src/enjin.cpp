@@ -4,7 +4,7 @@
 
 // Enjin - oni samurai. Run with: main.exe --hero enjin
 // main.cpp owns walking, jumping, guarding and stamina; this file adds the sprites,
-// the 5-hit combo and Enjin's own dash on top of that.
+// the 5-hit combo, the guard animations and Enjin's own dash on top of that.
 namespace {
 constexpr float FrameSize = 256;        // Every frame of every sheet is 256x256
 constexpr float SpriteScale = 0.375f;   // Sheet pixels -> game pixels
@@ -32,9 +32,16 @@ constexpr float DashFps = 25;
 constexpr float DashCost = 22;                    // Stamina main.cpp charges per Shift press
 constexpr float DashHold = 0.05f;                 // Kept in Player::dashTime while dashing
 
+constexpr float GuardFps = 18;
+constexpr int RaiseFrames = 3, SwapFrames = 5, PerfectFrames = 6, LowerFrames = 2;
+
 constexpr float JumpSpeed = 222, LandTime = 0.12f;
 enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
-enum class State { Idle, Walk, Air, Land, Attack, Dash };
+enum class State { Idle, Walk, Air, Land, Attack, Dash,
+                   Guard,       // Sword raised, held on the last frame
+                   GuardHit,    // Blocked a hit: swaps hands, then holds the new pose
+                   Perfect,     // Perfect block: the sword bounces up
+                   Lower };     // Puts the sword away
 
 // Pixels travelled during each dash frame: slow in, burst, slow out
 const float dashStep[DashFrames] = {0,0,0,0,-2,36,110,120,62,20,8,3,0,0,0,0,0};
@@ -53,10 +60,14 @@ float lungeProgress(float t) {
 
 class Enjin final : public Character {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
+    Texture2D guard{}, guardSwap[2]{}, perfect{};   // guardSwap[0]: left hand to right hand, [1]: back
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
     bool queued = false, dashKeepsCombo = false, hopping = false;
+    int guardHand = 0, swapFrom = 0;    // 0 = left hand up, hilt to the left; 1 = right hand
+    int seenBlocks = -1;                // Last Player::blockedHits; -1 = not read yet
+    float lastPerfect = 0;
     float lastX = 0, lastY = GroundY;
     std::vector<bool> struck;           // Enemies already hit by the current attack
 
@@ -80,6 +91,25 @@ class Enjin final : public Character {
         if (dir) facing = dir;          // Can turn around between two attacks
         enter(State::Attack);
     }
+    // Reacts to a hit blocked since the last update
+    void readBlocks(const Player& p) {
+        if (seenBlocks < 0) seenBlocks = p.blockedHits;
+        bool blocked = p.blockedHits != seenBlocks, perfectBlock = p.perfectTime > lastPerfect;
+        seenBlocks = p.blockedHits;
+        lastPerfect = p.perfectTime;
+        if (state == State::Dash) return;
+        if (perfectBlock) {             // Interrupts everything, attacks too
+            queued = false;
+            guardHand = 0;
+            enter(State::Perfect);
+        } else if (blocked && state != State::Attack && state != State::Perfect) {
+            swapFrom = guarding() ? guardHand : 0;
+            guardHand = 1 - swapFrom;   // Every blocked hit changes hands
+            enter(State::GuardHit);
+        }
+    }
+    bool guarding() const { return state == State::Guard || state == State::GuardHit; }
+    void raiseGuard() { guardHand = 0; enter(State::Guard); }
     bool enemyAhead(float x, const std::vector<Enemy>& enemies) const {
         for (const Enemy& e : enemies) {
             float forward = (e.x - x)*facing;
@@ -103,10 +133,12 @@ class Enjin final : public Character {
 public:
     Enjin() {
         idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
+        guard = load("block"); perfect = load("perfect_block");
+        guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
         for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash}) UnloadTexture(t);
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], perfect}) UnloadTexture(t);
         for (const Texture2D& t : attack) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
@@ -117,6 +149,8 @@ public:
         comboTime += dt;
         int dir = heldDirection();
         bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !p.blocking;
+        bool wantGuard = p.blocking || p.parryTime > 0;
+        readBlocks(p);
 
         // main.cpp has just accepted a Shift press when dashTime is above our own hold value
         if (p.dashTime > DashHold) {
@@ -166,15 +200,36 @@ public:
                 if (stateTime >= length) {
                     if (state == State::Dash) p.dashTime = 0;
                     if (queued && grounded && !p.blocking) beginAttack();
+                    else if (wantGuard) { queued = false; raiseGuard(); }
                     else { queued = false; enter(!grounded ? State::Air : dir ? State::Walk : State::Idle); }
                 }
             } break;
+            case State::Guard:
+            case State::GuardHit:
+            case State::Perfect:
+            case State::Lower: {
+                float frames = stateTime*GuardFps;
+                if (click && grounded) beginAttack();
+                else if (state == State::Perfect) {
+                    if (frames < PerfectFrames) break;
+                    if (wantGuard) { raiseGuard(); stateTime = RaiseFrames/GuardFps; }  // Already raised
+                    else enter(State::Lower);
+                }
+                else if (state == State::Lower) {
+                    if (wantGuard) raiseGuard();
+                    else if (dir || !grounded || frames >= LowerFrames)
+                        enter(!grounded ? State::Air : dir ? State::Walk : State::Idle);
+                }
+                else if (!wantGuard && (state == State::Guard || frames >= SwapFrames)) enter(State::Lower);
+            } break;
             case State::Air:
-                if (grounded) enter(State::Land);
+                if (wantGuard) raiseGuard();
+                else if (grounded) enter(State::Land);
                 break;
             default:
                 if (!grounded) enter(State::Air);
                 else if (click) beginAttack();
+                else if (wantGuard) raiseGuard();
                 else if (state != State::Land || stateTime >= LandTime) {
                     State next = dir ? State::Walk : State::Idle;
                     if (next != state) enter(next);
@@ -186,9 +241,9 @@ public:
         else facing = p.facing;
         if (state == State::Dash) p.dashTime = DashHold;    // No stamina regeneration while dashing
 
-        // Visual lift of the last attack; falls quickly if a dash interrupts it
+        // Visual lift of the last attack; falls quickly if a dash or perfect block interrupts it
         float t = (stateTime*AttackFps - HopStart)/(HopEnd - HopStart);
-        if (state == State::Dash) hop = std::max(0.f, hop - HopFallSpeed*dt);
+        if (state == State::Dash || state == State::Perfect) hop = std::max(0.f, hop - HopFallSpeed*dt);
         else hop = hopping && state == State::Attack && t > 0 && t < 1 ? 4*HopHeight*t*(1 - t) : 0;
 
         lastX = p.position.x;
@@ -215,6 +270,22 @@ public:
             case State::Attack:
                 sheet = &attack[comboStep];
                 frame = std::min(int(stateTime*AttackFps), attackFrames() - 1);
+                break;
+            case State::Guard:
+                sheet = &guard;
+                frame = std::min(int(stateTime*GuardFps), RaiseFrames - 1);
+                break;
+            case State::GuardHit:
+                sheet = &guardSwap[swapFrom];
+                frame = std::min(int(stateTime*GuardFps), SwapFrames - 1);
+                break;
+            case State::Perfect:
+                sheet = &perfect;
+                frame = std::min(int(stateTime*GuardFps), PerfectFrames - 1);
+                break;
+            case State::Lower:          // The raise played backwards
+                sheet = &guard;
+                frame = std::max(0, LowerFrames - 1 - int(stateTime*GuardFps));
                 break;
         }
         // A negative source width flips the sprite horizontally

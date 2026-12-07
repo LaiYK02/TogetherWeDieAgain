@@ -206,7 +206,7 @@ void hurt(Player& p,int damage) {
     if(p.hp<=0 || p.dodging() || p.perfectTime>0) return;
     if(p.parryTime>0) { p.parryTime=0; p.perfectTime=PerfectTime; return; }
     if(p.invulnerable>0) return;
-    if(p.blocking && p.stamina>=10) { p.stamina-=10; return; }
+    if(p.blocking && p.stamina>=10) { p.stamina-=10; p.blockedHits++; return; }
     p.hp=std::max(0,p.hp-damage);
     p.invulnerable=0.42f;
 }

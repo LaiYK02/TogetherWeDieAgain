@@ -12,6 +12,7 @@ struct Player {
     bool blocking = false;
     float parryTime = 0;    // A hit taken while this is above 0 becomes a perfect block
     float perfectTime = 0;  // Time left of a perfect block: this player is slowed and cannot be hurt
+    int blockedHits = 0;    // Goes up by 1 for every normal block, so heroes can animate it
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
 
