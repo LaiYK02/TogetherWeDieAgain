@@ -51,9 +51,14 @@ constexpr int RaiseFrames = 3, SwapFrames = 5, PerfectFrames = 6, LowerFrames = 
 constexpr int HurtFrames = 7;
 constexpr float HurtFps = 18;
 
+// Death: kneels on the sword (seconds per frame), turns to ash, and the wind leaves only the sword
+const float deathTimes[] = {.06f, .06f, .10f, .14f, .16f, .08f, .12f, .14f, .40f, .20f, .14f, .14f, .50f};
+constexpr int DeathFrames = sizeof(deathTimes)/sizeof(deathTimes[0]), AshFrames = 29, AshBlow = 8;   // The wind starts at frame AshBlow
+constexpr float AshFps = 12;
+
 constexpr float JumpSpeed = 222, LandTime = 0.12f;
 enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
-enum class State { Idle, Walk, Air, Land, Attack, Dash, Hurt,
+enum class State { Idle, Walk, Air, Land, Attack, Dash, Hurt, Dead,
                    Guard,       // Sword raised, held on the last frame
                    GuardHit,    // Blocked a hit: swaps hands, then holds the new pose
                    Perfect,     // Perfect block: the sword bounces up
@@ -76,7 +81,7 @@ float stepProgress(float t, float from, float to) {
 
 class Enjin final : public Character {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
-    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{};   // guardSwap[0]: left hand to right hand, [1]: back
+    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{}, death{}, ash{};   // guardSwap[0]: left hand to right hand, [1]: back
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
@@ -170,13 +175,14 @@ public:
     Enjin() {
         idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
         guard = load("block"); perfect = load("perfect_block"); hurt = load("hurt");
+        death = load("death"); ash = load("ash");
         guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
         guardWalk[0] = load("block_walk_a"); guardWalk[1] = load("block_walk_b");
         swapWalk[0] = load("block_a_to_b_walk"); swapWalk[1] = load("block_b_to_a_walk");
         for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt}) UnloadTexture(t);
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt, death, ash}) UnloadTexture(t);
         for (const Texture2D& t : attack) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
@@ -310,6 +316,18 @@ public:
         lastY = p.position.y;
     }
 
+    void updateDead(Player& p, float dt) override {
+        if (state != State::Dead) { enter(State::Dead); guardMoving = false; }
+        else stateTime += dt;
+        // Killed in the air: stays thrown back until the feet touch the ground
+        if (p.position.y < GroundY) stateTime = std::min(stateTime, deathTimes[0] + deathTimes[1]/2);
+        hop = std::max(0.f, hop - HopFallSpeed*dt);
+        // The shadow leaves with the ash
+        float ashTime = stateTime;
+        for (float t : deathTimes) ashTime -= t;
+        p.shadow = 1 - stepProgress(ashTime*AshFps, AshBlow, AshFrames - 6);
+    }
+
     void draw(const Player& p) const override {
         const Texture2D* sheet = &idle;
         int frame = 0;
@@ -335,6 +353,12 @@ public:
                 sheet = &hurt;
                 frame = std::min(int(stateTime*HurtFps), HurtFrames - 1);
                 break;
+            case State::Dead: {
+                float t = stateTime;
+                while (frame < DeathFrames && t >= deathTimes[frame]) t -= deathTimes[frame++];
+                if (frame < DeathFrames) sheet = &death;
+                else { sheet = &ash; frame = std::min(int(t*AshFps), AshFrames - 1); }
+            } break;
             case State::Guard:
                 sheet = &guard;
                 frame = std::min(int(stateTime*GuardFps), RaiseFrames - 1);

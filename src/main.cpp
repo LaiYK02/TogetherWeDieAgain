@@ -23,6 +23,7 @@
 *        dt is 0 during hit stop, so never divide by dt.
 *        dt is smaller during your own perfect block, so your hero slows down by itself.
 *      - update() runs every frame after movePlayer(), but not while the player is dead.
+*        Then updateDead() runs instead: write your death animation there.
 *        To change the normal movement, edit Player& p inside your own update().
 *      - To hurt an enemy just lower e.hp (not below 0). Freeze, shake, flash, knockback and
 *        damage number then happen by themselves. Hit each enemy once per attack.
@@ -202,6 +203,8 @@ constexpr float ParryWindow=0.2f, ParryCost=12;         // How long after the cl
 constexpr float PerfectTime=0.6f, PerfectSlow=0.25f;    // Player's speed during a perfect block
 constexpr float PerfectEaseIn=0.08f, PerfectEaseOut=0.25f;
 constexpr float PerfectZoom=0.35f, PerfectShake=5, PerfectShakeTime=0.25f;
+// Death close-up: only in the camera of the player who died
+constexpr float DeathZoom=1, DeathZoomTime=1, DeathViewUp=20;   // Aims a little above the body
 // 1 during a perfect block, easing back to 0 at its end
 float perfectAmount(const Player& p) {
     float t=bound(p.perfectTime/PerfectEaseOut,0,1);
@@ -218,6 +221,11 @@ void hurt(Player& p,int damage) {
     p.invulnerable=0.42f;   // Longer than StaggerTime, so nobody is hit again before they can act
     p.staggerTime=StaggerTime;
     p.hurtHits++;
+}
+void fall(Player& p,float dt,float gravity=510) {
+    p.verticalSpeed+=gravity*dt;
+    p.position.y=bound(p.position.y+p.verticalSpeed*dt,12,RestY);
+    if(p.position.y>=RestY) p.verticalSpeed=0;
 }
 void movePlayer(Player& p,float dt) {
     int direction=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
@@ -241,9 +249,7 @@ void movePlayer(Player& p,float dt) {
     if(!wasDashing && direction) p.facing=direction;
     if(!p.staggered() && (IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W)) && p.position.y>=RestY)
         p.verticalSpeed=-222;
-    p.verticalSpeed+=(IsKeyDown(KEY_S)?1000:510)*dt;
-    p.position.y=bound(p.position.y+p.verticalSpeed*dt,12,RestY);
-    if(p.position.y>=RestY) p.verticalSpeed=0;
+    fall(p,dt,IsKeyDown(KEY_S)?1000:510);
     float speed=p.dashTime>0?320*p.facing:direction*(p.blocking?55:110);
     p.position.x=bound(p.position.x+speed*dt,Left,Right);
     p.dashTime=std::max(0.f,p.dashTime-dt);
@@ -386,11 +392,14 @@ Camera2D viewCamera(const Impact& fx,const Player& local) {
     float focus=perfectAmount(local)*bound(since/PerfectEaseIn,0,1);
     float jolt=local.perfectTime>0?PerfectShake*bound(1-since/PerfectShakeTime,0,1):0;
     float size=fx.stop>0?0:std::max(ShakeSize*fx.shake/ShakeTime,jolt), t=(fx.shake+local.perfectTime)*100;
-    float zoom=(1+2*size/H)*(1+PerfectZoom*focus);
+    float closeUp=bound(local.deadTime/DeathZoomTime,0,1);
+    closeUp*=closeUp*(3-2*closeUp);
+    float zoom=(1+2*size/H)*(1+PerfectZoom*focus+DeathZoom*closeUp);
+    focus=std::max(focus,closeUp);
     float halfW=(W/2.f+size)/zoom, halfH=(H/2.f+size)/zoom;     // Keeps the view inside the picture
     Camera2D camera{};
     camera.target={bound(W/2.f+(local.position.x-W/2.f)*focus,halfW,W-halfW),
-                   bound(H/2.f+(local.position.y-H/2.f)*focus,halfH,H-halfH)};
+                   bound(H/2.f+(local.position.y-DeathViewUp*closeUp-H/2.f)*focus,halfH,H-halfH)};
     camera.zoom=RenderScale*zoom;
     camera.offset={(W/2.f+size*std::sin(t))*RenderScale,(H/2.f+size*std::sin(t*1.3f+1))*RenderScale};
     return camera;
@@ -461,7 +470,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;
-    DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
+    DrawEllipse(int(p.position.x),Deck-1,8,2,Fade(ink(0x735957),p.shadow));
     hero.draw(p);
     for(auto& arrow:a.arrows){
         float vx=arrow.velocity.x/170,vy=arrow.velocity.y/170;
@@ -475,9 +484,9 @@ void overlay(const Arena& a) {
     hud(p);
     if(!p.hp){
         const char* message="You fell";
-        box(225,146,190,45,0x243444);
-        DrawText(message,(W-MeasureText(message,16))/2,152,16,ink(0xffdb9f));
-        DrawText("Press T to train again",264,177,10,RAYWHITE);
+        box(225,50,190,45,0x243444);    // High enough not to cover the death close-up
+        DrawText(message,(W-MeasureText(message,16))/2,56,16,ink(0xffdb9f));
+        DrawText("Press T to train again",264,81,10,RAYWHITE);
     }
 }
 } // namespace
@@ -525,6 +534,10 @@ int main(int argc,char** argv) {
             hero->update(arena.player,arena.enemies,playerStep);
             if(detectHits(arena,before)) step=0;
             updateEnemies(arena,step);
+        } else {
+            arena.player.deadTime+=step;
+            fall(arena.player,step);    // Killed in the air: lands first
+            hero->updateDead(arena.player,step);
         }
         updateImpact(arena,step);
         BeginTextureMode(canvas); ClearBackground(BLACK);

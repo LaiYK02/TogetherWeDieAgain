@@ -17,6 +17,8 @@ struct Player {
     int hurtHits = 0;       // Goes up by 1 for every hit that hurts, so heroes can animate it
     bool attackPressed = false; // LMB pressed this frame, or during a stagger that has just ended
     bool attackQueued = false;  // LMB pressed during a stagger (main.cpp only)
+    float deadTime = 0;     // Time since this player died
+    float shadow = 1;       // How visible the shadow on the ground is, 0..1
     bool staggered() const { return staggerTime > 0; }
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
@@ -34,6 +36,7 @@ struct Enemy {
 struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
+    virtual void updateDead(Player&, float) {}  // Runs instead of update() after the player dies: death animation
     virtual void draw(const Player&) const = 0;
     virtual ~Character() = default;
 };
