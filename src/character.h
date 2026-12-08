@@ -13,6 +13,11 @@ struct Player {
     float parryTime = 0;    // A hit taken while this is above 0 becomes a perfect block
     float perfectTime = 0;  // Time left of a perfect block: this player is slowed and cannot be hurt
     int blockedHits = 0;    // Goes up by 1 for every normal block, so heroes can animate it
+    float staggerTime = 0;  // Time left of the stagger after being hurt: cannot walk, jump or attack
+    int hurtHits = 0;       // Goes up by 1 for every hit that hurts, so heroes can animate it
+    bool attackPressed = false; // LMB pressed this frame, or during a stagger that has just ended
+    bool attackQueued = false;  // LMB pressed during a stagger (main.cpp only)
+    bool staggered() const { return staggerTime > 0; }
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
 

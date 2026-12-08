@@ -48,9 +48,12 @@ constexpr float DashHold = 0.05f;                 // Kept in Player::dashTime wh
 constexpr float GuardFps = 18;
 constexpr int RaiseFrames = 3, SwapFrames = 5, PerfectFrames = 6, LowerFrames = 2;
 
+constexpr int HurtFrames = 7;
+constexpr float HurtFps = 18;
+
 constexpr float JumpSpeed = 222, LandTime = 0.12f;
 enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
-enum class State { Idle, Walk, Air, Land, Attack, Dash,
+enum class State { Idle, Walk, Air, Land, Attack, Dash, Hurt,
                    Guard,       // Sword raised, held on the last frame
                    GuardHit,    // Blocked a hit: swaps hands, then holds the new pose
                    Perfect,     // Perfect block: the sword bounces up
@@ -73,12 +76,14 @@ float stepProgress(float t, float from, float to) {
 
 class Enjin final : public Character {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
-    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{};   // guardSwap[0]: left hand to right hand, [1]: back
+    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{};   // guardSwap[0]: left hand to right hand, [1]: back
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
     bool queued = false, dashKeepsCombo = false, hopping = false;
     int guardHand = 0, swapFrom = 0;    // 0 = left hand up, hilt to the left; 1 = right hand
+    int seenHurts = -1;                 // Last Player::hurtHits; -1 = not read yet
+    bool hurtKeepsCombo = false;        // Hit during an attack: the combo can go on after it
     int seenBlocks = -1;                // Last Player::blockedHits; -1 = not read yet
     float lastPerfect = 0, guardWalkTime = 0;
     bool guardMoving = false;           // Walking with the sword raised
@@ -108,14 +113,20 @@ class Enjin final : public Character {
         if (dir) facing = dir;          // Can turn around between two attacks
         enter(State::Attack);
     }
-    // Reacts to a hit blocked since the last update
-    void readBlocks(const Player& p) {
-        if (seenBlocks < 0) seenBlocks = p.blockedHits;
+    // Reacts to a hit taken or blocked since the last update
+    void readHits(const Player& p) {
+        if (seenBlocks < 0) { seenBlocks = p.blockedHits; seenHurts = p.hurtHits; }
         bool blocked = p.blockedHits != seenBlocks, perfectBlock = p.perfectTime > lastPerfect;
         seenBlocks = p.blockedHits;
         lastPerfect = p.perfectTime;
+        bool injured = p.hurtHits != seenHurts;
+        seenHurts = p.hurtHits;
         if (state == State::Dash) return;
-        if (perfectBlock) {             // Interrupts everything, attacks too
+        if (injured) {
+            hurtKeepsCombo = state == State::Attack;
+            queued = false;
+            enter(State::Hurt);
+        } else if (perfectBlock) {             // Interrupts everything, attacks too
             queued = false;
             guardHand = 0;
             enter(State::Perfect);
@@ -158,14 +169,14 @@ class Enjin final : public Character {
 public:
     Enjin() {
         idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
-        guard = load("block"); perfect = load("perfect_block");
+        guard = load("block"); perfect = load("perfect_block"); hurt = load("hurt");
         guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
         guardWalk[0] = load("block_walk_a"); guardWalk[1] = load("block_walk_b");
         swapWalk[0] = load("block_a_to_b_walk"); swapWalk[1] = load("block_b_to_a_walk");
         for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect}) UnloadTexture(t);
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt}) UnloadTexture(t);
         for (const Texture2D& t : attack) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
@@ -175,15 +186,15 @@ public:
         stateTime += dt;
         comboTime += dt;
         int dir = heldDirection();
-        bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !p.blocking;
+        bool click = p.attackPressed && !p.blocking;
         bool wantGuard = p.blocking || p.parryTime > 0;
-        readBlocks(p);
+        readHits(p);
 
         // main.cpp has just accepted a Shift press when dashTime is above our own hold value
         if (p.dashTime > DashHold) {
             if (state == State::Dash) p.stamina = std::min(100.f, p.stamina + DashCost);  // Already dashing: refund
             else {
-                dashKeepsCombo = state == State::Attack;
+                dashKeepsCombo = state == State::Attack || (state == State::Hurt && hurtKeepsCombo);
                 queued = false;
                 if (dir) facing = dir;
                 lastX = p.position.x - 320*p.facing*dt;     // Undo the standard dash's first step
@@ -197,6 +208,8 @@ public:
             p.verticalSpeed = 0;
         }
         bool grounded = p.position.y >= GroundY;
+
+        if (state == State::Hurt && hurtKeepsCombo) comboTime = 0;
 
         // The dash and the attacks replace the standard movement
         if (state == State::Dash) {
@@ -241,6 +254,13 @@ public:
                     else { queued = false; enter(!grounded ? State::Air : dir ? State::Walk : State::Idle); }
                 }
             } break;
+            case State::Hurt:
+                if (wantGuard) raiseGuard();
+                else if (p.staggered()) break;
+                else if (click && grounded) beginAttack();
+                else if (dir || !grounded || stateTime*HurtFps >= HurtFrames)
+                    enter(!grounded ? State::Air : dir ? State::Walk : State::Idle);
+                break;
             case State::Guard:
             case State::GuardHit:
             case State::Perfect:
@@ -281,9 +301,9 @@ public:
         else facing = p.facing;
         if (state == State::Dash) p.dashTime = DashHold;    // No stamina regeneration while dashing
 
-        // Visual lift of the last attack; falls quickly if a dash or perfect block interrupts it
+        // Visual lift of the last attack; falls quickly if something interrupts it
         float t = (stateTime*AttackFps - HopStart)/(HopEnd - HopStart);
-        if (state == State::Dash || state == State::Perfect) hop = std::max(0.f, hop - HopFallSpeed*dt);
+        if (state == State::Dash || state == State::Perfect || state == State::Hurt) hop = std::max(0.f, hop - HopFallSpeed*dt);
         else hop = hopping && state == State::Attack && t > 0 && t < 1 ? 4*HopHeight*t*(1 - t) : 0;
 
         lastX = p.position.x;
@@ -310,6 +330,10 @@ public:
             case State::Attack:
                 sheet = &attack[comboStep];
                 frame = std::min(int(stateTime*AttackFps), attackFrames() - 1);
+                break;
+            case State::Hurt:
+                sheet = &hurt;
+                frame = std::min(int(stateTime*HurtFps), HurtFrames - 1);
                 break;
             case State::Guard:
                 sheet = &guard;

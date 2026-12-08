@@ -64,6 +64,7 @@ class SorcererSupreme final : public Character {
     std::vector<Ember> embers;
     Beam beam;
     int stage = -1, nextStage = 0, buffered = 0, castDir = 1;
+    int seenHits = -1;  // Last Player::hurtHits; -1 = not read yet
     float castTime = 0, comboTime = 0, walkTime = 0;
     bool released = false, walking = false;
     // Shared movement runs first. Keep only the last movement state, so damage,
@@ -173,13 +174,21 @@ class SorcererSupreme final : public Character {
 
 public:
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
-        const bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+        if (seenHits >= 0 && p.hurtHits != seenHits) {
+            // Hurt: cancel the cast, but the combo can go on after the stagger.
+            if (stage >= 0) comboTime = ComboWindow;
+            stage = -1;
+            buffered = 0;
+            beam.time = 0;
+        }
+        seenHits = p.hurtHits;
+        const bool clicked = p.attackPressed;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
         const bool casting = !p.blocking && !continuingDodge && (stage>=0 || clicked);
         if (casting) holdCastPosition(p,dt);
         lastMotion = {p.position,p.verticalSpeed,p.facing,p.dodging()};
         haveMotion = true;
-        walking=!casting && !p.dodging() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
+        walking=!casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
         walkTime=walking?std::fmod(walkTime+dt,.6f):0;
         if (p.blocking || p.dodging()) {
             stage=-1;

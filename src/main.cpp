@@ -3,7 +3,7 @@
 *
 *   1. WHERE DOES MY CODE GO?
 *      Ask: "Is this for EVERY hero, or only for MINE?"
-*        Every hero -> main.cpp               e.g. walking, jump, block, enemies, map, HUD,
+*        Every hero -> main.cpp               e.g. walking, jump, block, stagger, enemies, map, HUD,
 *                                                  hit stop, screen shake, damage numbers
 *        Only mine  -> src/<your_hero>.cpp    e.g. combo, Q/E/R/F skills, special dash,
 *                                                  sprites, damage and range of your attacks
@@ -26,6 +26,10 @@
 *        To change the normal movement, edit Player& p inside your own update().
 *      - To hurt an enemy just lower e.hp (not below 0). Freeze, shake, flash, knockback and
 *        damage number then happen by themselves. Hit each enemy once per attack.
+*      - Being hurt staggers every hero (StaggerTime). main.cpp already stops walking, jumping
+*        and clicking. In your file: read LMB with p.attackPressed (not IsMouseButtonPressed),
+*        do not start Q/E/R/F skills while p.staggered(), and when p.hurtHits goes up, cancel
+*        your attack but keep the combo, and play your hurt animation.
 *      - Switching hero or pressing T deletes your object and makes a new one. Load textures
 *        in the constructor and unload them in the destructor, never in draw().
 *        HP, MP and stamina live in Player and are shared by all heroes.
@@ -203,17 +207,22 @@ float perfectAmount(const Player& p) {
     float t=bound(p.perfectTime/PerfectEaseOut,0,1);
     return t*t*(3-2*t);
 }
+// Being hurt: the player cannot walk, jump or attack for a moment. Dash or block to escape.
+constexpr float StaggerTime=0.22f;
 void hurt(Player& p,int damage) {
     if(p.hp<=0 || p.dodging() || p.perfectTime>0) return;
     if(p.parryTime>0) { p.parryTime=0; p.perfectTime=PerfectTime; return; }
     if(p.invulnerable>0) return;
     if(p.blocking && p.stamina>=10) { p.stamina-=10; p.blockedHits++; return; }
     p.hp=std::max(0,p.hp-damage);
-    p.invulnerable=0.42f;
+    p.invulnerable=0.42f;   // Longer than StaggerTime, so nobody is hit again before they can act
+    p.staggerTime=StaggerTime;
+    p.hurtHits++;
 }
 void movePlayer(Player& p,float dt) {
     int direction=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
-    if(p.dashTime<=0 && direction) p.facing=direction;
+    bool wasDashing=p.dashTime>0;
+    p.staggerTime=std::max(0.f,p.staggerTime-dt);
     if(IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) p.guardTime+=dt;
     if(IsMouseButtonReleased(MOUSE_BUTTON_RIGHT)) p.guardTime=0;
     p.parryTime=std::max(0.f,p.parryTime-dt);
@@ -224,7 +233,13 @@ void movePlayer(Player& p,float dt) {
     if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22) {
         p.stamina-=22; p.dashTime=0.14f;
     }
-    if((IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W)) && p.position.y>=RestY)
+    if(p.blocking || p.parryTime>0 || p.dashTime>0) { p.staggerTime=0; p.attackQueued=false; }
+    // A click during the stagger is remembered until it ends
+    p.attackPressed=IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || p.attackQueued;
+    p.attackQueued=p.staggered() && p.attackPressed;
+    if(p.staggered()) { direction=0; p.attackPressed=false; }
+    if(!wasDashing && direction) p.facing=direction;
+    if(!p.staggered() && (IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W)) && p.position.y>=RestY)
         p.verticalSpeed=-222;
     p.verticalSpeed+=(IsKeyDown(KEY_S)?1000:510)*dt;
     p.position.y=bound(p.position.y+p.verticalSpeed*dt,12,RestY);
@@ -448,7 +463,6 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
     const Player& p=a.player;
     DrawEllipse(int(p.position.x),Deck-1,8,2,ink(0x735957));
     hero.draw(p);
-    if(p.blocking || p.invulnerable>0 || p.parryTime>0 || p.perfectTime>0) DrawRing(p.position,12.5f,13.5f,0,360,48,ink(0xcff9f6));
     for(auto& arrow:a.arrows){
         float vx=arrow.velocity.x/170,vy=arrow.velocity.y/170;
         DrawLineEx({arrow.pos.x-12*vx,arrow.pos.y-12*vy},arrow.pos,1,ink(0x5a4444));
