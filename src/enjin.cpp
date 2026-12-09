@@ -220,6 +220,7 @@ public:
                 if (dir) facing = dir;
                 lastX = p.position.x - 320*p.facing*dt;     // Undo the standard dash's first step
                 enter(State::Dash);
+                p.dash.start((DashFrames - DashStart)/DashFps);   // No new dash until this one is over
             }
         }
 

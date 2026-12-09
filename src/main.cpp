@@ -43,7 +43,10 @@
 *   5. KEYS ALREADY USED BY EVERYONE
 *      A D move | W/Space jump | S fall faster | Left Shift dash (cannot be hit) | RMB tap: perfect block, hold: block
 *      1-4 switch hero | T reset | Esc quit
-*      Free for your hero: LMB (attack) and Q E R F (skills)
+*      Free for your hero: LMB (attack), Q E R (skills) and F (ultimate)
+*      Skill bar: when a skill is used, call p.skills[SkillQ].start(seconds) (SkillE, SkillR, Ultimate).
+*      main.cpp counts it down and draws the bar; check p.skills[...].ready() before using a skill.
+*      The Shift slot shows p.dash. If your dash lasts longer than 0.14 s, call p.dash.start(length).
 *
 *   6. TEAMWORK
 *      - Do not edit another member's hero file without asking.
@@ -238,8 +241,8 @@ void movePlayer(Player& p,float dt) {
         p.parryTime=ParryWindow; p.stamina-=ParryCost;
     }
     p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=0.16f && p.stamina>=10;
-    if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22) {
-        p.stamina-=22; p.dashTime=0.14f;
+    if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22 && p.dash.ready()) {
+        p.stamina-=22; p.dashTime=0.14f; p.dash.start(0.14f);
     }
     if(p.blocking || p.parryTime>0 || p.dashTime>0) { p.staggerTime=0; p.attackQueued=false; }
     // A click during the stagger is remembered until it ends
@@ -430,11 +433,91 @@ void hud(const Player& p) {
     DrawText("MP",16,32,10,ink(0xb7daed));meter(38,34,95,5,p.mana,0x62b5da,0x405667);
     DrawText("ST",16,44,10,ink(0xf1d3a1));meter(38,46,95,5,p.stamina,0xe5b966,0x665b4c);
     box(434,8,198,100,0x243444);box(434,8,3,100,0xcfa66c);
-    const char* keys[]={"A D","W / SPACE","S / SHIFT","LMB","RMB","Q E R F","1 2 3 4","T"};
-    const char* actions[]={"Move","Jump","Drop / Dash","Attack","Tap parry / Hold block","Skill slots","Switch hero","Reset training"};
+    const char* keys[]={"A D","W / SPACE","S / SHIFT","LMB","RMB","Q E R / F","1 2 3 4","T"};
+    const char* actions[]={"Move","Jump","Drop / Dash","Attack","Tap parry / Hold block","Skills / Ultimate","Switch hero","Reset training"};
     for(int i=0;i<8;i++){
         DrawText(keys[i],442,13+12*i,10,ink(0xf5cc8b));
         DrawText(actions[i],505,13+12*i,10,ink(0xe0ebdf));
+    }
+}
+
+// ---------- Skill bar: pixel art, drawn one logical pixel at a time ----------
+constexpr float SkillPopTime=0.3f, SkillSweepTime=0.45f, SkillGlowTime=0.6f, SkillCountdown=3;
+const char* glyph(char c) {     // 3x5 pixel font, row by row
+    switch(c) {
+        case '0': return "111101101101111"; case '1': return "010110010010111"; case '2': return "111001111100111";
+        case '3': return "111001111001111"; case '4': return "101101111001001"; case '5': return "111100111001111";
+        case '6': return "111100111101111"; case '7': return "111001010010010"; case '8': return "111101111101111";
+        case '9': return "111101111001111"; case '.': return "000000000000010"; case 'S': return "111100111001111";
+        case 'H': return "101101111101101"; case 'I': return "111010010010111"; case 'F': return "111100110100100";
+        case 'T': return "111010010010010"; case 'Q': return "111101101111001"; case 'E': return "111100110100111";
+        case 'R': return "110101110101101"; default: return "000000000000000";
+    }
+}
+void dot(float x,float y,Color c,float alpha=1) { DrawRectangle(int(std::round(x)),int(std::round(y)),1,1,Fade(c,alpha)); }
+void pixelText(const char* s,int cx,int y,int size,Color c) {   // Centred, with a dark outline
+    int n=int(std::strlen(s)), x=cx-(n*4*size-size)/2;
+    for(int pass=0;pass<2;pass++) for(int i=0;i<n;i++) {
+        const char* g=glyph(s[i]);
+        for(int k=0;k<15;k++) if(g[k]=='1') for(int a=0;a<size;a++) for(int b=0;b<size;b++) {
+            int px=x+(i*4+k%3)*size+a, py=y+(k/3)*size+b;
+            if(pass==1) { dot(px,py,c); continue; }
+            for(int ox=-1;ox<=1;ox++) for(int oy=-1;oy<=1;oy++) if(size>1 || !ox || !oy) dot(px+ox,py+oy,ink(0x100c14));
+        }
+    }
+}
+// remain: part of the cooldown still to go (0..1); left: seconds; ready: time since it came off cooldown
+void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float ready) {
+    const Color edge=ink(0x1b2533), fill=ink(0x243444), top=ink(0x2e4256), rim=ink(0xffdb9f), rim2=ink(0xb98a52);
+    const Color shade=ink(0x0e141c), glow=ink(0xfff3c4), gold=ink(0xffc23a);
+    bool fresh=ready>=0 && ready<SkillGlowTime;
+    float R=r*(ready>=0 && ready<SkillPopTime?1+0.22f*std::sin(PI*ready/SkillPopTime):1);   // Pops when ready
+    float sweep=2*PI*(1-remain);
+    int size=int(std::ceil(R))+5;
+    for(int y=-size;y<=size;y++) for(int x=-size;x<=size;x++) {
+        float d=std::hypot(float(x),float(y));
+        if(d>R+1.5f) {      // Gold halo just after it is ready
+            if(fresh && d<R+5) dot(cx+x,cy+y,gold,(1-ready/SkillGlowTime)*(1-(d-R-1.5f)/3.5f)*0.8f);
+            continue;
+        }
+        if(d>R+0.5f) { dot(cx+x,cy+y,edge); continue; }
+        if(d>R-0.5f) { dot(cx+x,cy+y,fresh?glow:rim); continue; }
+        if(d>R-1.5f) { dot(cx+x,cy+y,fresh?gold:rim2); continue; }
+        if(d>R-2.5f) { dot(cx+x,cy+y,edge); continue; }
+        dot(cx+x,cy+y,y<-R*0.3f?top:fill);
+        if(std::abs(std::abs(x)+std::abs(y)-std::round(R*0.45f))<0.5f) dot(cx+x,cy+y,rim2,0.6f);  // Empty icon for now
+        float angle=std::atan2(float(x),float(-y));        // Clockwise from 12 o'clock
+        if(angle<0) angle+=2*PI;
+        if(remain>0 && angle>=sweep) dot(cx+x,cy+y,shade,0.72f);
+        if(ready>=0 && ready<SkillSweepTime) {             // A band of light sweeps across once
+            float s=x+y*0.6f-(-R*1.4f+ready/SkillSweepTime*R*2.8f);
+            if(std::abs(s)<2.2f) dot(cx+x,cy+y,WHITE,std::abs(s)<1?0.85f:0.45f);
+        }
+    }
+    if(remain>0 && remain<1) for(float d=0;d<R-2.5f;d+=0.5f) dot(cx+std::sin(sweep)*d,cy-std::cos(sweep)*d,rim,0.85f);
+    if(remain>0 && left<=SkillCountdown) {
+        int big=r>12?2:1;
+        pixelText(TextFormat("%.1f",std::ceil(left*10)/10),cx,cy-2*big,big,WHITE);
+    }
+    int width=int(std::strlen(key))*4+3, ky=cy+r+4;
+    DrawRectangle(cx-width/2,ky,width,9,edge); DrawRectangle(cx-width/2+1,ky+1,width-2,7,fill);
+    pixelText(key,cx,ky+2,1,rim);
+}
+void skillBar(const Player& p) {
+    struct Slot { const char* key; int x, r; int skill; };     // skill -1 = the shared dash
+    const Slot slots[]={{"SHIFT",-62,11,-1},{"Q",-34,11,SkillQ},{"F",0,16,Ultimate},{"E",34,11,SkillE},{"R",62,11,SkillR}};
+    for(const Slot& s:slots) {
+        int cy=322-(s.r-11);
+        const Cooldown& c=s.skill<0?p.dash:p.skills[s.skill];
+        if(s.skill<0 && c.ready() && p.stamina<22) skillSlot(W/2+s.x,cy,s.r,s.key,1,99,-1);  // Dark until there is stamina to dash
+        else skillSlot(W/2+s.x,cy,s.r,s.key,c.total>0?c.left/c.total:0,c.left,c.readyAge);
+    }
+}
+void tickSkills(Player& p,float step,float dt) {
+    for(Cooldown* cd:{&p.dash,&p.skills[0],&p.skills[1],&p.skills[2],&p.skills[3]}) {
+        Cooldown& c=*cd;
+        if(c.left>0) { c.left=std::max(0.f,c.left-step); if(c.left<=0) c.readyAge=0; }
+        else if(c.readyAge>=0) c.readyAge+=dt;
     }
 }
 
@@ -493,6 +576,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
 void overlay(const Arena& a) {
     const Player& p=a.player;
     hud(p);
+    skillBar(p);
     if(!p.hp){
         const char* message="You fell";
         box(225,50,190,45,0x243444);    // High enough not to cover the death close-up
@@ -527,6 +611,8 @@ int main(int argc,char** argv) {
             if(!next || next==factory) continue;    // Empty slot or already playing this hero
             factory=next;
             arena.player.dashTime=0;                // A dash does not carry over to the new hero
+            for(Cooldown& c:arena.player.skills) c=Cooldown{};  // Nor do the old hero's cooldowns
+            arena.player.dash=Cooldown{};
             hero.reset(factory());
         }
         // Hit stop: time stands still (step 0), but key presses and clicks are still read
@@ -543,6 +629,7 @@ int main(int argc,char** argv) {
             arena.player.perfectTime=std::max(0.f,arena.player.perfectTime-step);
             movePlayer(arena.player,playerStep);
             hero->update(arena.player,arena.enemies,playerStep);
+            tickSkills(arena.player,playerStep,dt);
             if(detectHits(arena,before)) step=0;
             updateEnemies(arena,step,*hero);
         } else {

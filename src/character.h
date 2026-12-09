@@ -3,6 +3,15 @@
 #include <algorithm>
 #include <vector>
 
+// Skill bar slots, drawn by main.cpp at the bottom of the screen. Shift (dash) has its own slot.
+enum SkillSlot { SkillQ, SkillE, SkillR, Ultimate, SkillCount };   // Ultimate = F, the big middle slot
+struct Cooldown {
+    float total = 0, left = 0;  // Seconds
+    float readyAge = -1;        // Time since it came off cooldown, for the ready flash (main.cpp)
+    void start(float seconds) { total = left = seconds; readyAge = -1; }
+    bool ready() const { return left <= 0; }
+};
+
 // Logical pixels on the single training platform. The position is the orb centre.
 struct Player {
     Vector2 position{70, 242};
@@ -19,6 +28,9 @@ struct Player {
     bool attackQueued = false;  // LMB pressed during a stagger (main.cpp only)
     float deadTime = 0;     // Time since this player died
     float shadow = 1;       // How visible the shadow on the ground is, 0..1
+    Cooldown dash;          // Shift: main.cpp starts it with its short dash and takes no new Shift
+                            // press until it is over. A hero with a longer dash restarts it with that length.
+    Cooldown skills[SkillCount];    // Start one with p.skills[SkillQ].start(seconds); main.cpp counts it down
     bool staggered() const { return staggerTime > 0; }
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
