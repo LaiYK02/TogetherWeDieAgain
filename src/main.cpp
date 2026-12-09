@@ -179,7 +179,7 @@ struct Impact {
     std::vector<Spark> sparks;
     std::vector<DamageNumber> numbers;
 };
-struct Arrow { Vector2 pos, velocity; };
+struct Arrow { Vector2 pos, velocity; size_t source; };
 struct Arena {
     Player player;
     std::vector<Enemy> enemies{{false,416},{true,557}};
@@ -212,11 +212,11 @@ float perfectAmount(const Player& p) {
 }
 // Being hurt: the player cannot walk, jump or attack for a moment. Dash or block to escape.
 constexpr float StaggerTime=0.22f;
-void hurt(Player& p,int damage) {
+void hurt(Player& p,int damage,bool standardGuard=true) {
     if(p.hp<=0 || p.dodging() || p.perfectTime>0) return;
-    if(p.parryTime>0) { p.parryTime=0; p.perfectTime=PerfectTime; return; }
+    if(standardGuard && p.parryTime>0) { p.parryTime=0; p.perfectTime=PerfectTime; return; }
     if(p.invulnerable>0) return;
-    if(p.blocking && p.stamina>=10) { p.stamina-=10; p.blockedHits++; return; }
+    if(standardGuard && p.blocking && p.stamina>=10) { p.stamina-=10; p.blockedHits++; return; }
     p.hp=std::max(0,p.hp-damage);
     p.invulnerable=0.42f;   // Longer than StaggerTime, so nobody is hit again before they can act
     p.staggerTime=StaggerTime;
@@ -257,9 +257,10 @@ void movePlayer(Player& p,float dt) {
     if(!p.blocking && p.dashTime<=0) p.stamina=std::min(100.f,p.stamina+16*dt);
 }
 
-void updateEnemies(Arena& a,float dt) {
+void updateEnemies(Arena& a,float dt,Character& hero) {
     Player& p=a.player;
-    for(Enemy& e:a.enemies) {
+    for(size_t index=0;index<a.enemies.size();++index) {
+        Enemy& e=a.enemies[index];
         if(e.hp<=0) {
             e.deadTime+=dt;
             if(e.deadTime>=RespawnTime) {
@@ -274,22 +275,32 @@ void updateEnemies(Arena& a,float dt) {
         e.facing=dx>=0?1:-1;
         if(e.windup>0) {
             e.windup=std::max(0.f,e.windup-dt);
-            if(e.windup>0) continue;
+            GuardResult guard=GuardResult::Standard;
+            if(!e.archer) {
+                Vector2 hand{e.x,Deck-17.f}, tip{e.x+33*e.facing,hand.y};
+                guard=hero.intercept(p,{index,false,hand,tip,{0,0},12,e.windup},e);
+            }
+            if(e.windup>0 && guard!=GuardResult::Intercepted) continue;
+            e.windup=0;
             if(e.archer) {
                 Vector2 start{e.x+19*e.facing,Deck-17.f};
                 float ax=p.position.x-start.x, ay=p.position.y-start.y;
                 float length=std::max(1.f,std::sqrt(ax*ax+ay*ay));
-                a.arrows.push_back({start,{ax/length*170,ay/length*170}});
-            } else if(std::abs(dx)<=33 && std::abs(p.position.y-RestY)<20) hurt(p,12);
+                a.arrows.push_back({start,{ax/length*170,ay/length*170},index});
+            } else if(guard!=GuardResult::Intercepted && std::abs(dx)<=33 && std::abs(p.position.y-RestY)<20)
+                hurt(p,12,guard==GuardResult::Standard);
             e.cooldown=e.archer?1.35f:0.88f;
         } else if(!e.archer && std::abs(dx)>26) {
             e.x=bound(e.x+e.facing*std::min(40*dt,std::abs(dx)-26),Left,Right);
         } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
     }
     for(Arrow& arrow:a.arrows) {
+        Vector2 from=arrow.pos;
         arrow.pos.x+=arrow.velocity.x*dt; arrow.pos.y+=arrow.velocity.y*dt;
-        if(!p.dodging() && CheckCollisionCircles(arrow.pos,2,p.position,10)) {
-            hurt(p,8); arrow.pos.x=-20;
+        GuardResult guard=hero.intercept(p,{arrow.source,true,from,arrow.pos,arrow.velocity,8,0},a.enemies[arrow.source]);
+        if(guard==GuardResult::Intercepted) arrow.pos.x=-20;
+        else if(!p.dodging() && CheckCollisionCircles(arrow.pos,2,p.position,10)) {
+            hurt(p,8,guard==GuardResult::Standard); arrow.pos.x=-20;
         }
     }
     a.arrows.erase(std::remove_if(a.arrows.begin(),a.arrows.end(),[](const Arrow& arrow) {
@@ -533,7 +544,7 @@ int main(int argc,char** argv) {
             movePlayer(arena.player,playerStep);
             hero->update(arena.player,arena.enemies,playerStep);
             if(detectHits(arena,before)) step=0;
-            updateEnemies(arena,step);
+            updateEnemies(arena,step,*hero);
         } else {
             arena.player.deadTime+=step;
             fall(arena.player,step);    // Killed in the air: lands first

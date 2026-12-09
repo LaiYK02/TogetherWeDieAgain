@@ -67,11 +67,47 @@ bool touches(const Enemy& e, float start, float end, float y, float radius) {
 }
 void damage(Enemy& e, int amount) { e.hp = std::max(0, e.hp-amount); }
 
+enum class Defense { Idle, Raising, Predict, Barrier, Recover, Return };
+constexpr float PredictWindow=.15f, LookAhead=.14f, MissRecovery=.17f;
+constexpr float ReturnTime=.60f, ReturnImpact=.32f;
+struct ReturnSpell {
+    size_t source=0;
+    int damage=0, facing=1;
+    bool projectile=false, hit=false;
+    Vector2 caster{}, incoming{}, entry{}, exit{}, target{};
+};
+
+Vector2 mixPoint(Vector2 a, Vector2 b, float t) {
+    t=fraction(t);
+    return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};
+}
+Vector2 shieldCenter(const Player& p) { return {p.position.x+20*p.facing,p.position.y-3}; }
+// Intersect the swept attack with the same projected disc used by the artwork.
+bool shieldContact(const Player& p, Vector2 from, Vector2 to, Vector2& contact) {
+    if ((from.x-p.position.x)*p.facing<0 || (to.x-from.x)*p.facing>=0) return false;
+    Vector2 center=shieldCenter(p);
+    float x=(from.x-center.x)/18, y=(from.y-center.y)/33;
+    float dx=(to.x-from.x)/18, dy=(to.y-from.y)/33;
+    float c=x*x+y*y-1, a=dx*dx+dy*dy, b=x*dx+y*dy;
+    if (c<=0) { contact=from; return true; }
+    float disc=b*b-a*c;
+    if (a<=0 || disc<0) return false;
+    float t=(-b-std::sqrt(disc))/a;
+    if (t<0 || t>1) return false;
+    contact=mixPoint(from,to,t);
+    return true;
+}
+
 class SorcererSupreme final : public Character {
     Sheet idle{"sorcerer_supreme_idle",8}, air{"sorcerer_supreme_air",8}, walk{"sorcerer_supreme_walking",6};
     Sheet first{"sorcerer_supreme_attack1",6}, second{"sorcerer_supreme_attack2",6}, third{"sorcerer_supreme_attack3",8};
     Sheet boltArt{"golden_missile",8}, beamArt{"golden_beam",8}, sealArt{"casting_seal",8};
     Sheet dashArt{"sorcerer_supreme_dash",16}, airDashArt{"sorcerer_supreme_air_dash",16}, portalArt{"blink_portal",16};
+    Sheet guardArt{"sorcerer_supreme_guard",12}, airGuardArt{"sorcerer_supreme_air_guard",12};
+    Sheet barrierArt{"golden_barrier",16};
+    Defense defense=Defense::Idle;
+    float defenseTime=0;
+    ReturnSpell counter;
     Blink blink, closing;
     std::array<const Sheet*,3> casts{{&first,&second,&third}};
     std::vector<Missile> missiles;
@@ -90,6 +126,81 @@ class SorcererSupreme final : public Character {
         bool dodging;
     } lastMotion{};
     bool haveMotion = false;
+
+    void setDefense(Defense state) {
+        defense=state;
+        defenseTime=0;
+    }
+    void updateDefense(Player& p,std::vector<Enemy>& enemies,float dt) {
+        bool paidPress=IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && p.parryTime>0;
+        p.parryTime=0; // This hero resolves taps against incoming trajectories.
+        if (defense==Defense::Return) {
+            // perfectTime uses world time; hero dt is slowed by the shared perfect-block camera.
+            defenseTime=ReturnTime-p.perfectTime;
+            if (p.dodging()) { p.dashTime=0; p.stamina=std::min(100.f,p.stamina+22); }
+            p.position=counter.caster;
+            p.facing=counter.facing;
+            p.verticalSpeed=0;
+            if (!counter.hit && counter.source<enemies.size()) {
+                Enemy& attacker=enemies[counter.source];
+                counter.target.x=attacker.x;
+                if (defenseTime>=ReturnImpact) {
+                    counter.hit=true;
+                    if (attacker.hp>0) damage(attacker,counter.damage);
+                    burst(counter.target,-counter.facing,18,85);
+                }
+            }
+            if (p.perfectTime<=0) setDefense(Defense::Idle);
+            return;
+        }
+        if (p.dodging() || blink.active() || p.staggered()) { setDefense(Defense::Idle); return; }
+        defenseTime+=dt;
+        if (p.blocking) {
+            if (defense!=Defense::Barrier) setDefense(Defense::Barrier);
+            return;
+        }
+        if (defense==Defense::Barrier) setDefense(Defense::Idle);
+        if (paidPress && defense==Defense::Idle) setDefense(Defense::Raising);
+        if (defense==Defense::Raising) {
+            if (IsMouseButtonReleased(MOUSE_BUTTON_RIGHT)) setDefense(Defense::Predict);
+            else if (p.guardTime>=.16f) setDefense(Defense::Idle);
+        } else if (defense==Defense::Predict && defenseTime>=PredictWindow) setDefense(Defense::Recover);
+        else if (defense==Defense::Recover && defenseTime>=MissRecovery) setDefense(Defense::Idle);
+    }
+
+    void drawDefense(const Player& p,Rectangle sprite) const {
+        const Sheet& body=p.position.y<DeckY-GroundOffset?airGuardArt:guardArt;
+        int frame=4+int(idleTime*8)%8;
+        if (defense==Defense::Raising) frame=std::min(3,int(defenseTime*40));
+        if (defense==Defense::Recover) frame=3-std::min(3,int(defenseTime/MissRecovery*4));
+        body.draw(frame,p.facing,sprite);
+        if (defense==Defense::Barrier) {
+            Vector2 c=shieldCenter(p);
+            barrierArt.draw(int(idleTime*32)%16,p.facing,{c.x-20.5f,c.y-38,41,76});
+        }
+        if (defense!=Defense::Return) return;
+        float t=defenseTime;
+        float size=42*ease((t+.015f)/.09f)*(1-ease((t-.37f)/.23f));
+        for (Vector2 gate:{counter.entry,counter.exit})
+            portalArt.draw(int(t*36)%16,p.facing,{gate.x-size*.32f,gate.y-size*.5f,size*.64f,size});
+        bool emerging=t>=.18f;
+        if (t>=ReturnImpact || (t>.15f && !emerging)) return;
+        Vector2 start=emerging?counter.exit:counter.incoming;
+        Vector2 end=emerging?counter.target:counter.entry;
+        Vector2 head=mixPoint(start,end,emerging?(t-.18f)/(ReturnImpact-.18f):t/.15f);
+        float dx=end.x-start.x,dy=end.y-start.y;
+        if (std::abs(dx)+std::abs(dy)<.01f) dx=-counter.facing;
+        float length=std::max(1.f,std::sqrt(dx*dx+dy*dy));
+        Vector2 tail{head.x-12*dx/length,head.y-12*dy/length};
+        if (counter.projectile) {
+            DrawLineEx(tail,head,2,Color{117,77,54,255});
+            DrawCircleV(head,2,Color{255,223,143,255});
+        } else {
+            float angle=std::atan2(dy,dx)*RAD2DEG;
+            DrawRing(head,8,11,angle-55,angle+55,16,Color{255,221,138,255});
+            DrawLineEx(tail,head,2,Color{255,246,211,255});
+        }
+    }
 
     void advanceClosing(float dt) {
         if (!closing.active()) return;
@@ -267,6 +378,44 @@ class SorcererSupreme final : public Character {
     }
 
 public:
+    GuardResult intercept(Player& p,const IncomingAttack& attack,const Enemy& source) override {
+        if (p.hp<=0 || p.dodging() || p.perfectTime>0) return GuardResult::PassThrough;
+        bool predict=defense==Defense::Predict && attack.windup<=LookAhead;
+        bool shield=defense==Defense::Barrier && p.blocking && p.stamina>=10 && attack.windup<=0;
+        if (!predict && !shield) return GuardResult::PassThrough;
+        Vector2 end=attack.to, contact{};
+        if (predict && attack.projectile) {
+            end.x+=attack.velocity.x*LookAhead;
+            end.y+=attack.velocity.y*LookAhead;
+        }
+        if (!shieldContact(p,attack.from,end,contact)) return GuardResult::PassThrough;
+        if (shield) {
+            p.stamina-=10;
+            ++p.blockedHits;
+            burst(contact,p.facing,20,78);
+        } else {
+            setDefense(Defense::Return);
+            p.perfectTime=ReturnTime;
+            p.verticalSpeed=0;
+            counter.source=attack.source;
+            counter.damage=attack.damage;
+            counter.projectile=attack.projectile;
+            counter.hit=false;
+            counter.caster=p.position;
+            counter.facing=p.facing;
+            counter.incoming=attack.from;
+            // The shield catches at its outer rim. A return portal sits nearer the
+            // hands so even a point-blank sword strike visibly travels into it.
+            float reach=std::min(16.f,std::abs(contact.x-p.position.x));
+            counter.entry={p.position.x+reach*p.facing,contact.y};
+            counter.target={source.x,DeckY-17};
+            counter.exit={std::max(3.f,std::min(WorldWidth-3,source.x-source.facing*24)),counter.target.y};
+            burst(counter.entry,p.facing,9,48);
+            burst(counter.exit,source.facing,7,44);
+        }
+        return GuardResult::Intercepted;
+    }
+
     void updateDead(Player&,float dt) override { advanceClosing(dt); }
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
@@ -279,9 +428,11 @@ public:
             beam.time = 0;
         }
         seenHits = p.hurtHits;
-        const bool clicked = p.attackPressed;
+        updateDefense(p,enemies,dt);
+        const bool guarding=defense!=Defense::Idle;
+        const bool clicked = p.attackPressed && !guarding;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
-        const bool casting = !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked);
+        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked);
         if (casting) holdCastPosition(p,dt);
         advanceClosing(dt);
         if (!casting && p.dashTime>DashHold && IsKeyPressed(KEY_LEFT_SHIFT)) {
@@ -294,7 +445,7 @@ public:
         haveMotion = true;
         walking=!blinking && !casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
         walkTime=walking?std::fmod(walkTime+dt,.6f):0;
-        if (p.blocking || blinking || p.dodging()) {
+        if (guarding || p.blocking || blinking || p.dodging()) {
             stage=-1;
             nextStage=buffered=0;
             beam.time=0;
@@ -332,6 +483,7 @@ public:
         drawPortals(closing);
         drawPortals(blink);
         if (blink.active()) drawBlinkSprite(sprite);
+        else if (defense!=Defense::Idle && p.hp>0) drawDefense(p,sprite);
         else if (stage>=0) {
             const Cast& c=Casts[stage];
             casts[stage]->draw(std::min(c.frames-1,int(castTime/c.frameTime)),castDir,sprite);

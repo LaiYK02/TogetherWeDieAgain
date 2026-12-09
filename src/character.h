@@ -31,11 +31,22 @@ struct Enemy {
     float deadTime = 0;     // Time since it was killed
 };
 
+// A hero can intercept a live attack before its ordinary body-hit check.
+struct IncomingAttack {
+    size_t source;
+    bool projectile;
+    Vector2 from, to, velocity;
+    int damage;
+    float windup; // Remaining melee windup; zero for released attacks.
+};
+enum class GuardResult { Standard, PassThrough, Intercepted };
+
 // Add a .cpp beside main.cpp. Define a Character subclass and one file-local
 // RegisterCharacter<YourClass> object. Select it with main.exe --hero <id>.
 struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
+    virtual GuardResult intercept(Player&, const IncomingAttack&, const Enemy&) { return GuardResult::Standard; }
     virtual void updateDead(Player&, float) {}  // Runs instead of update() after the player dies: death animation
     virtual void draw(const Player&) const = 0;
     virtual ~Character() = default;
