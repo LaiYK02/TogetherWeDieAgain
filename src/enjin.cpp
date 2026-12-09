@@ -48,6 +48,12 @@ constexpr float DashHold = 0.05f;                 // Kept in Player::dashTime wh
 constexpr float GuardFps = 18;
 constexpr int RaiseFrames = 3, SwapFrames = 5, PerfectFrames = 6, LowerFrames = 2;
 
+// Perfect block flash: white burst, gold rays, rainbow ring. Timed in our own dt, which the
+// perfect block slows to a quarter, so it plays in slow motion
+constexpr int ParryFrames = 8;
+constexpr float ParryFrameTime = 0.016f;
+constexpr float ParryReach = 18, ParryHeight = 10, ParrySize = 96;   // Where the blades meet; drawn size
+
 constexpr int HurtFrames = 7;
 constexpr float HurtFps = 18;
 
@@ -81,7 +87,7 @@ float stepProgress(float t, float from, float to) {
 
 class Enjin final : public Character {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
-    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{}, death{}, ash{};   // guardSwap[0]: left hand to right hand, [1]: back
+    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{}, death{}, ash{}, parryFlash{};   // guardSwap[0]: left hand to right hand, [1]: back
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
@@ -91,6 +97,9 @@ class Enjin final : public Character {
     bool hurtKeepsCombo = false;        // Hit during an attack: the combo can go on after it
     int seenBlocks = -1;                // Last Player::blockedHits; -1 = not read yet
     float lastPerfect = 0, guardWalkTime = 0;
+    float parryAge = -1;                // Time since the perfect block flash began; below 0 = none
+    Vector2 parryAt{};
+    int parryFacing = 1;
     bool guardMoving = false;           // Walking with the sword raised
     float lastX = 0, lastY = GroundY;
     int hitWindow = -1;                 // Row of hitWindows last in use
@@ -126,6 +135,11 @@ class Enjin final : public Character {
         lastPerfect = p.perfectTime;
         bool injured = p.hurtHits != seenHurts;
         seenHurts = p.hurtHits;
+        if (perfectBlock) {
+            parryAge = 0;
+            parryFacing = p.facing;
+            parryAt = {p.position.x + p.facing*ParryReach, p.position.y - ParryHeight};
+        }
         if (state == State::Dash) return;
         if (injured) {
             hurtKeepsCombo = state == State::Attack;
@@ -175,14 +189,14 @@ public:
     Enjin() {
         idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
         guard = load("block"); perfect = load("perfect_block"); hurt = load("hurt");
-        death = load("death"); ash = load("ash");
+        death = load("death"); ash = load("ash"); parryFlash = load("parry_flash");
         guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
         guardWalk[0] = load("block_walk_a"); guardWalk[1] = load("block_walk_b");
         swapWalk[0] = load("block_a_to_b_walk"); swapWalk[1] = load("block_b_to_a_walk");
         for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt, death, ash}) UnloadTexture(t);
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt, death, ash, parryFlash}) UnloadTexture(t);
         for (const Texture2D& t : attack) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
@@ -191,6 +205,7 @@ public:
     void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
         stateTime += dt;
         comboTime += dt;
+        if (parryAge >= 0) parryAge += dt;
         int dir = heldDirection();
         bool click = p.attackPressed && !p.blocking;
         bool wantGuard = p.blocking || p.parryTime > 0;
@@ -391,6 +406,11 @@ public:
         Rectangle dest{std::round((p.position.x - size/2)*3)/3,
                        std::round((p.position.y + FootOffset - FootRow*SpriteScale - hop)*3)/3, size, size};
         DrawTexturePro(*sheet, source, dest, {0, 0}, 0, WHITE);
+
+        int flash = int(parryAge/ParryFrameTime);
+        if (parryAge >= 0 && flash < ParryFrames)
+            DrawTexturePro(parryFlash, {flash*FrameSize, 0, FrameSize*parryFacing, FrameSize},
+                           {parryAt.x - ParrySize/2, parryAt.y - ParrySize/2, ParrySize, ParrySize}, {0, 0}, 0, WHITE);
     }
 };
 RegisterCharacter<Enjin> registration("enjin");
