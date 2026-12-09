@@ -48,6 +48,18 @@ struct Ember {
     float age, life;
 };
 
+constexpr float OpenTime=.32f, EnterTime=.14f, TransitTime=.035f, ExitTime=.16f;
+constexpr float BlinkTime=OpenTime+EnterTime+TransitTime+ExitTime, CloseTime=.23f;
+constexpr float BlinkDistance=120.f, DashHold=.06f;
+float fraction(float value) { return std::max(0.f,std::min(1.f,value)); }
+float ease(float value) { float t=fraction(value); return t*t*(3-2*t); }
+struct Blink {
+    float time=-1, start=0, end=0, y=0, entry=0, exit=0;
+    int dir=1;
+    bool airborne=false;
+    bool active() const { return time>=0; }
+};
+
 float distanceToEdge(float x, int dir) { return std::max(0.f, dir > 0 ? WorldWidth-x : x); }
 bool touches(const Enemy& e, float start, float end, float y, float radius) {
     return e.hp > 0 && y+radius >= DeckY-SkullHeight && y-radius <= DeckY
@@ -56,16 +68,18 @@ bool touches(const Enemy& e, float start, float end, float y, float radius) {
 void damage(Enemy& e, int amount) { e.hp = std::max(0, e.hp-amount); }
 
 class SorcererSupreme final : public Character {
-    Sheet idle{"pixel_reference/right",1}, walk{"sorcerer_supreme_walking",6};
+    Sheet idle{"sorcerer_supreme_idle",8}, air{"sorcerer_supreme_air",8}, walk{"sorcerer_supreme_walking",6};
     Sheet first{"sorcerer_supreme_attack1",6}, second{"sorcerer_supreme_attack2",6}, third{"sorcerer_supreme_attack3",8};
     Sheet boltArt{"golden_missile",8}, beamArt{"golden_beam",8}, sealArt{"casting_seal",8};
+    Sheet dashArt{"sorcerer_supreme_dash",16}, airDashArt{"sorcerer_supreme_air_dash",16}, portalArt{"blink_portal",16};
+    Blink blink, closing;
     std::array<const Sheet*,3> casts{{&first,&second,&third}};
     std::vector<Missile> missiles;
     std::vector<Ember> embers;
     Beam beam;
     int stage = -1, nextStage = 0, buffered = 0, castDir = 1;
     int seenHits = -1;  // Last Player::hurtHits; -1 = not read yet
-    float castTime = 0, comboTime = 0, walkTime = 0;
+    float castTime = 0, comboTime = 0, walkTime = 0, idleTime = 0;
     bool released = false, walking = false;
     // Shared movement runs first. Keep only the last movement state, so damage,
     // parries and other changes to Player survive a cast.
@@ -76,6 +90,86 @@ class SorcererSupreme final : public Character {
         bool dodging;
     } lastMotion{};
     bool haveMotion = false;
+
+    void advanceClosing(float dt) {
+        if (!closing.active()) return;
+        closing.time+=dt;
+        if (closing.time>=BlinkTime+CloseTime) closing.time=-1;
+    }
+
+    void beginBlink(const Player& p,float dt) {
+        blink.dir=p.facing;
+        blink.start=haveMotion?lastMotion.position.x:std::max(17.f,std::min(623.f,p.position.x-320*p.facing*dt));
+        blink.y=haveMotion?lastMotion.position.y:p.position.y;
+        if (p.verticalSpeed<0 && blink.y>=DeckY-GroundOffset) blink.y=p.position.y;
+        blink.airborne=blink.y<DeckY-GroundOffset || p.verticalSpeed<0;
+        blink.end=std::max(17.f,std::min(623.f,blink.start+blink.dir*BlinkDistance));
+        float inset=std::min(18.f,std::abs(blink.end-blink.start)*.2f);
+        blink.entry=blink.start+blink.dir*inset;
+        blink.exit=blink.end-blink.dir*inset;
+        blink.time=0;
+    }
+
+    void advanceBlink(Player& p,float dt) {
+        blink.time=std::min(BlinkTime,blink.time+dt);
+        float enter=ease((blink.time-OpenTime)/EnterTime);
+        float emerge=ease((blink.time-OpenTime-EnterTime-TransitTime)/ExitTime);
+        float clearance=std::min(22.f,std::abs(blink.end-blink.start)*.24f);
+        if (blink.time<OpenTime+EnterTime+TransitTime)
+            p.position.x=blink.start+(blink.entry+blink.dir*clearance-blink.start)*enter;
+        else
+            p.position.x=blink.end+(blink.exit-blink.dir*clearance-blink.end)*(1-emerge);
+        p.position.y=std::max(12.f,blink.y-6.f*enter*(1-emerge));
+        p.verticalSpeed=0;
+        p.facing=blink.dir;
+        p.dashTime=DashHold; // Shared damage and targeting use Player::dodging().
+        if (blink.time>=BlinkTime) {
+            p.dashTime=0;
+            closing=blink;
+            blink.time=-1;
+        }
+    }
+
+    void drawPortals(const Blink& b) const {
+        if (!b.active()) return;
+        int frame=int(b.time*32)%16;
+        float shrink=1-ease((b.time-BlinkTime)/CloseTime);
+        for (int i=0;i<2;i++) {
+            float size=64*ease((b.time-.035f*i)/(OpenTime-.035f*i))*shrink;
+            if (size<1) continue;
+            float x=i?b.exit:b.entry;
+            float width=size*.68f;
+            portalArt.draw((frame+5*i)%16,b.dir,{x-width/2,b.y-4-size/2,width,size});
+        }
+    }
+
+    void drawBlinkSprite(Rectangle sprite) const {
+        float t=blink.time;
+        int frame=0;
+        float visible=1;
+        bool entering=t<OpenTime+EnterTime;
+        if (t<OpenTime) {
+            int circle=std::min(8,int(t/OpenTime*9));
+            frame=blink.dir>0?circle:(8-circle)%8; // Preserve screen-space counterclockwise rotation after mirroring.
+        } else if (entering) {
+            float u=fraction((t-OpenTime)/EnterTime);
+            frame=9+std::min(3,int(u*4));
+            visible=1-ease(u);
+        } else if (t<OpenTime+EnterTime+TransitTime) return;
+        else {
+            float u=fraction((t-OpenTime-EnterTime-TransitTime)/ExitTime);
+            frame=12+std::min(3,int(u*4));
+            visible=ease(u);
+        }
+        // Wipe across the 128-pixel body area so the head enters before the trailing cloak.
+        float cut=64+128*(entering?visible:1-visible);
+        float lo=entering?0:cut, hi=entering?cut:256;
+        float screenStart=blink.dir>0?lo:256-hi;
+        Rectangle src{frame*256.f+lo,0,(hi-lo)*blink.dir,256};
+        Rectangle dst{sprite.x+screenStart*Scale,sprite.y,(hi-lo)*Scale,sprite.height};
+        const Sheet& pose=blink.airborne?airDashArt:dashArt;
+        DrawTexturePro(pose.texture,src,dst,{0,0},0,WHITE);
+    }
 
     void holdCastPosition(Player& p, float dt) const {
         if (p.dodging()) {
@@ -173,7 +267,10 @@ class SorcererSupreme final : public Character {
     }
 
 public:
+    void updateDead(Player&,float dt) override { advanceClosing(dt); }
+
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
+        idleTime=std::fmod(idleTime+dt,1.f);
         if (seenHits >= 0 && p.hurtHits != seenHits) {
             // Hurt: cancel the cast, but the combo can go on after the stagger.
             if (stage >= 0) comboTime = ComboWindow;
@@ -184,13 +281,20 @@ public:
         seenHits = p.hurtHits;
         const bool clicked = p.attackPressed;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
-        const bool casting = !p.blocking && !continuingDodge && (stage>=0 || clicked);
+        const bool casting = !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked);
         if (casting) holdCastPosition(p,dt);
+        advanceClosing(dt);
+        if (!casting && p.dashTime>DashHold && IsKeyPressed(KEY_LEFT_SHIFT)) {
+            if (blink.active()) p.stamina=std::min(100.f,p.stamina+22.f);
+            else beginBlink(p,dt);
+        }
+        bool blinking=blink.active();
+        if (blinking) advanceBlink(p,dt);
         lastMotion = {p.position,p.verticalSpeed,p.facing,p.dodging()};
         haveMotion = true;
-        walking=!casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
+        walking=!blinking && !casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
         walkTime=walking?std::fmod(walkTime+dt,.6f):0;
-        if (p.blocking || p.dodging()) {
+        if (p.blocking || blinking || p.dodging()) {
             stage=-1;
             nextStage=buffered=0;
             beam.time=0;
@@ -225,7 +329,10 @@ public:
     void draw(const Player& p) const override {
         Rectangle sprite{std::round((p.position.x-128*Scale)*3)/3,
                          std::round((p.position.y+GroundOffset-FootRow*Scale)*3)/3,256*Scale,256*Scale};
-        if (stage>=0) {
+        drawPortals(closing);
+        drawPortals(blink);
+        if (blink.active()) drawBlinkSprite(sprite);
+        else if (stage>=0) {
             const Cast& c=Casts[stage];
             casts[stage]->draw(std::min(c.frames-1,int(castTime/c.frameTime)),castDir,sprite);
             Vector2 at=origin(p);
@@ -241,7 +348,10 @@ public:
                     {castDir>0?at.x:at.x-length,at.y-height/2,length,height});
             }
         } else if (walking) walk.draw(int(walkTime*10)%6,p.facing,sprite);
-        else idle.draw(0,p.facing,sprite);
+        else {
+            const Sheet& pose=p.position.y<DeckY-GroundOffset?air:idle;
+            pose.draw(int(idleTime*8)%8,p.facing,sprite);
+        }
 
         for (const Missile& m : missiles) {
             float width=26;
