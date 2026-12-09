@@ -22,6 +22,7 @@ constexpr float LungeFrom = 0.05f, LungeTo = 0.45f, LungeStop = 14;   // When it
 constexpr float ChaseDistance = 16, ChaseSpeed = 160;   // Follows an enemy it knocks away, so the next hit lands too
 constexpr int ThrustAttack = 3;         // The 4th attack ends in a thrust that darts forward
 constexpr float ThrustDistance = 26, ThrustFrom = 9.5f, ThrustTo = 11.5f;   // In frames
+constexpr float InterruptCooldown = 0.88f;  // A melee enemy hit while winding up loses its swing and waits this long
 constexpr float AttackReach = 54, ThrustReach = 64, AttackHeight = 27;
 
 // When each attack hurts, in frames counted from 0. Every row hits each enemy once.
@@ -182,6 +183,10 @@ class Enjin final : public Character {
             struck[i] = true;
             e.hp = std::max(0, e.hp - AttackDamage);
             chase = ChaseDistance;
+            if (!e.archer && e.windup > 0) {    // Hit before its blow landed: the swing is cancelled
+                e.windup = 0;
+                e.cooldown = InterruptCooldown;
+            }
         }
     }
 
