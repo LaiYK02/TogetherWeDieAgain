@@ -5,6 +5,8 @@
 // Enjin - oni samurai. Run with: main.exe --hero enjin
 // main.cpp owns walking, jumping, guarding and stamina; this file adds the sprites,
 // the 5-hit combo, the guard animations and Enjin's own dash on top of that.
+// Ultimate (F): a burst that hurts everyone close, then 20 s of a black-blue flaming sword
+// with its own 5-hit combo.
 namespace {
 constexpr float FrameSize = 256;        // Every frame of every sheet is 256x256
 constexpr float SpriteScale = 0.375f;   // Sheet pixels -> game pixels
@@ -55,6 +57,43 @@ constexpr int ParryFrames = 8;
 constexpr float ParryFrameTime = 0.016f;
 constexpr float ParryReach = 18, ParryHeight = 10, ParrySize = 96;   // Where the blades meet; drawn size
 
+// Ultimate
+constexpr float UltTime = 20, UltCooldown = 45;     // Seconds of the burning sword; cooldown from the cast
+// The cast, seconds per frame: a slow draw (0-4), holds the sword out while the swirl grows (5-8),
+// flash and burst (9-14), back to the idle pose
+const float ultStartTimes[] = {.15f, .15f, .12f, .12f, .12f, .15f, .15f, .15f, .15f,
+                               .07f, .04f, .04f, .06f, .06f, .06f, .1f, .1f};
+constexpr int UltStartFrames = sizeof(ultStartTimes)/sizeof(ultStartTimes[0]);
+constexpr int UltBurstFrame = 12;                   // The spikes burst out: everyone close is hurt
+// Black-blue ribbons that swirl around Enjin and spread out from the body during the cast (3D)
+constexpr float SwirlStart = 0.66f, SwirlGrow = 0.6f, SwirlFade = 0.3f, SwirlDepth = 260;
+struct Ribbon { float phase, spin, span, reach, flat, drop, roll, width; };   // Degrees, degrees per swirl, px
+constexpr Ribbon swirl[] = {{0, 520, 220, 70, .30f, 18, 0, 8}, {120, 600, 200, 60, .28f, 10, 8, 7},
+                            {240, 480, 230, 82, .35f, 22, -6, 9}, {60, 700, 180, 55, .9f, -10, 70, 6},
+                            {200, 650, 170, 66, .85f, -14, -65, 6}};
+constexpr float UltBurstRadius = 70;
+constexpr int UltBurstDamage = 40;
+// The flurry (5th hit): four huge cuts drawn with particles. Each cut is a circle in 3D, turned and
+// tipped toward the camera; the half nearer to us is drawn over Enjin, bigger and brighter.
+struct Cut { float start, from, to, roll, pitch; };    // Frame it starts; sweep angles, turn and tip (degrees)
+constexpr Cut flurryCuts[] = {{2, 150, -60, -20, 55}, {5, 200, -20, 5, 75}, {8, -150, 60, 25, 50}, {11, 160, -70, -5, 65}};
+constexpr float CutFrames = 2.5f, CutRadius = 95, CutAhead = 60, CutHeight = 6, CutDepth = 300;
+constexpr float CutSquash = 0.7f;     // Flattens the cuts so they stay near the pier
+constexpr float FlurryReach = 200;
+// Every hit of the ultimate's combo also throws a sword wave that flies until it leaves the screen,
+// hurting each enemy it passes once, and leaves a trail of black and blue particles
+constexpr float WaveSpeed = 380, WaveHitWidth = 16;
+// The wave is a crescent in 3D, tipped so one end comes toward the camera (bigger and brighter)
+constexpr float WaveRadius = 36, WaveBulge = 0.8f, WaveThickness = 11, WaveTip = 60, WaveDepth = 90;
+constexpr float ScreenLeft = -80, ScreenRight = 720;
+constexpr HitWindow ultHitWindows[] = {
+    {0, 3, 5, true, 60},
+    {1, 1, 3, true, AttackReach}, {1, 5, 7, true, AttackReach},
+    {2, 1, 2, false, AttackReach}, {2, 5, 6, false, AttackReach},
+    {3, 2, 4, false, 50},
+    {4, 3, 4, false, FlurryReach}, {4, 6, 7, false, FlurryReach}, {4, 9, 10, false, FlurryReach}, {4, 12, 13, false, FlurryReach},
+};
+
 constexpr int HurtFrames = 7;
 constexpr float HurtFps = 18;
 
@@ -66,6 +105,7 @@ constexpr float AshFps = 12;
 constexpr float JumpSpeed = 222, LandTime = 0.12f;
 enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
 enum class State { Idle, Walk, Air, Land, Attack, Dash, Hurt, Dead,
+                   UltStart,    // Casting the ultimate: cannot be hurt
                    Guard,       // Sword raised, held on the last frame
                    GuardHit,    // Blocked a hit: swaps hands, then holds the new pose
                    Perfect,     // Perfect block: the sword bounces up
@@ -86,9 +126,43 @@ float stepProgress(float t, float from, float to) {
     return t*t*(3 - 2*t);
 }
 
-class Enjin final : public Character {
+Texture2D load(const std::string& name) {
+    std::string path = std::string(GetApplicationDirectory()) + "resources/enjin/enjin_" + name + ".png";
+    Texture2D t = LoadTexture(path.c_str());
+    if (t.id) { GenTextureMipmaps(&t); SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR); }
+    return t;
+}
+// Every sheet that shows the sword; the ultimate has its own set ("ult_" in front of the name)
+struct Skin {
     Texture2D idle{}, walk{}, jump{}, dash{}, attack[ComboCount]{};
-    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{}, death{}, ash{}, parryFlash{};   // guardSwap[0]: left hand to right hand, [1]: back
+    Texture2D guard{}, guardSwap[2]{}, guardWalk[2]{}, swapWalk[2]{}, perfect{}, hurt{};   // guardSwap[0]: left hand to right hand, [1]: back
+    void load(const std::string& pre) {
+        idle = ::load(pre + "idle"); walk = ::load(pre + "walking"); jump = ::load(pre + "jump"); dash = ::load(pre + "dash");
+        guard = ::load(pre + "block"); perfect = ::load(pre + "perfect_block"); hurt = ::load(pre + "hurt");
+        guardSwap[0] = ::load(pre + "block_a_to_b"); guardSwap[1] = ::load(pre + "block_b_to_a");
+        guardWalk[0] = ::load(pre + "block_walk_a"); guardWalk[1] = ::load(pre + "block_walk_b");
+        swapWalk[0] = ::load(pre + "block_a_to_b_walk"); swapWalk[1] = ::load(pre + "block_b_to_a_walk");
+        for (int i = 0; i < ComboCount; i++) attack[i] = ::load(pre + "attack" + std::to_string(i + 1));
+    }
+    void unload() {
+        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt}) UnloadTexture(t);
+        for (const Texture2D& t : attack) UnloadTexture(t);
+    }
+};
+
+struct Wave { float x, y; int dir; float age; std::vector<bool> hit; float tip; };
+float noise(float a, float b, float c) { float h = std::sin(a*12.9898f + b*78.233f + c*37.719f)*43758.5453f; return h - std::floor(h); }
+struct Mote { Vector2 pos, vel; float age, life; Color color; float size; float z = 0; };   // z > 0: in front of Enjin
+
+class Enjin final : public Character {
+    Skin plain, burning;
+    Texture2D death{}, ash{}, parryFlash{}, ultStart{};
+    int waveCount = 0;                  // Every other wave tips the other way
+    std::vector<Wave> waves;
+    std::vector<Mote> motes;            // The waves' particle trail
+    float ultTime = 0;                  // Time left of the burning sword
+    bool ultCombo = false;              // The attack in progress is from the ultimate's combo
+    bool burstDone = false;
     State state = State::Idle;
     float stateTime = 0, comboTime = ComboWindow, hop = 0;
     int comboStep = 0, nextCombo = 0, facing = 1;
@@ -107,14 +181,16 @@ class Enjin final : public Character {
     float chase = 0;                    // Distance left to follow a knocked back enemy
     std::vector<bool> struck;           // Enemies already hit in that window
 
-    static Texture2D load(const char* name) {
-        std::string path = std::string(GetApplicationDirectory()) + "resources/enjin/enjin_" + name + ".png";
-        Texture2D t = LoadTexture(path.c_str());
-        if (t.id) { GenTextureMipmaps(&t); SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR); }
-        return t;
-    }
     void enter(State s) { state = s; stateTime = 0; }
-    int attackFrames() const { return std::max(1, attack[comboStep].width/int(FrameSize)); }
+    const Skin& skin() const { return ultTime > 0 ? burning : plain; }
+    const Texture2D& attackSheet() const { return (ultCombo ? burning : plain).attack[comboStep]; }
+    int attackFrames() const { return std::max(1, attackSheet().width/int(FrameSize)); }
+    int ultStartFrame() const {
+        int frame = 0;
+        for (float t = stateTime; frame < UltStartFrames - 1 && t >= ultStartTimes[frame]; frame++) t -= ultStartTimes[frame];
+        return frame;
+    }
+    float ultStartLength() const { float sum = 0; for (float t : ultStartTimes) sum += t; return sum; }
     static int heldDirection() { return int(IsKeyDown(KEY_D)) - int(IsKeyDown(KEY_A)); }
 
     void beginAttack() {
@@ -123,6 +199,7 @@ class Enjin final : public Character {
         comboTime = 0;
         queued = false;
         hitWindow = -1;
+        ultCombo = ultTime > 0;
         chase = 0;
         int dir = heldDirection();
         if (dir) facing = dir;          // Can turn around between two attacks
@@ -168,41 +245,105 @@ class Enjin final : public Character {
     void hitEnemies(const Player& p, std::vector<Enemy>& enemies) {
         if (std::abs(p.position.y - GroundY) > AttackHeight) return;
         int frame = int(stateTime*AttackFps), now = -1, row = 0;
-        for (const HitWindow& w : hitWindows) {
+        const HitWindow* table = ultCombo ? ultHitWindows : hitWindows;
+        int rows = ultCombo ? int(sizeof(ultHitWindows)/sizeof(HitWindow)) : int(sizeof(hitWindows)/sizeof(HitWindow));
+        for (int i = 0; i < rows; i++) {
+            const HitWindow& w = table[i];
             if (w.attack == comboStep && frame >= w.first && frame <= w.last) now = row;
             row++;
         }
         if (now < 0) return;
-        if (now != hitWindow) struck.assign(enemies.size(), false);
+        if (now != hitWindow) {
+            struck.assign(enemies.size(), false);
+            if (ultCombo && comboStep != ComboCount - 1) waves.push_back({p.position.x + facing*18, p.position.y - 2, facing, 0, std::vector<bool>(enemies.size(), false), (waveCount++%2 ? WaveTip : -WaveTip)});
+        }
         hitWindow = now;
-        const HitWindow& w = hitWindows[now];
+        const HitWindow& w = table[now];
         for (size_t i = 0; i < enemies.size(); i++) {
             Enemy& e = enemies[i];
             float forward = (e.x - p.position.x)*facing;
             if (struck[i] || e.hp <= 0 || forward < (w.bothSides ? -w.reach : -8) || forward > w.reach) continue;
             struck[i] = true;
-            e.hp = std::max(0, e.hp - AttackDamage);
-            chase = ChaseDistance;
-            if (!e.archer && e.windup > 0) {    // Hit before its blow landed: the swing is cancelled
-                e.windup = 0;
-                e.cooldown = InterruptCooldown;
+            if (!(ultCombo && comboStep == ComboCount - 1)) chase = ChaseDistance;
+            strike(e, AttackDamage);
+        }
+    }
+    static void strike(Enemy& e, int damage) {
+        e.hp = std::max(0, e.hp - damage);
+        if (!e.archer && e.windup > 0) {        // Hit before its blow landed: the swing is cancelled
+            e.windup = 0;
+            e.cooldown = InterruptCooldown;
+        }
+    }
+    void updateWaves(std::vector<Enemy>& enemies, float dt) {
+        static const Color trail[] = {{5, 6, 12, 255}, {29, 67, 196, 255}, {79, 143, 255, 255}, {191, 238, 255, 255}};
+        for (Wave& w : waves) {
+            w.x += w.dir*WaveSpeed*dt;
+            w.age += dt;
+            w.hit.resize(enemies.size(), false);
+            for (size_t i = 0; i < enemies.size(); i++)
+                if (!w.hit[i] && enemies[i].hp > 0 && std::abs(enemies[i].x - w.x) < WaveHitWidth) {
+                    w.hit[i] = true;
+                    strike(enemies[i], AttackDamage);
+                }
+            for (int k = 0; dt > 0 && k < 4; k++) {     // Particles shed from the back of the crescent
+                float a = GetRandomValue(-110, 110)/100.f, speed = float(GetRandomValue(40, 130));
+                motes.push_back({{w.x + w.dir*(std::cos(a)*26 - 10), w.y + std::sin(a)*36},
+                                 {-w.dir*speed, float(GetRandomValue(-25, 25))}, 0, GetRandomValue(30, 60)/100.f,
+                                 trail[GetRandomValue(0, 3)], GetRandomValue(0, 2) ? 1.f : 2.f});
             }
         }
+        waves.erase(std::remove_if(waves.begin(), waves.end(), [](const Wave& w) { return w.x < ScreenLeft || w.x > ScreenRight; }), waves.end());
+        for (Mote& m : motes) {
+            m.age += dt;
+            m.pos.x += m.vel.x*dt; m.pos.y += m.vel.y*dt;
+            float drag = std::exp(-3*dt);
+            m.vel.x *= drag; m.vel.y *= drag;
+        }
+        motes.erase(std::remove_if(motes.begin(), motes.end(), [](const Mote& m) { return m.age >= m.life; }), motes.end());
+    }
+    // Sheds the particles of every flurry cut that swept between the times from and to
+    void flurryParticles(const Player& p, float from, float to) {
+        for (const Cut& c : flurryCuts) {
+            float t0 = std::max(0.f, std::min(1.f, (from*AttackFps - c.start)/CutFrames));
+            float t1 = std::max(0.f, std::min(1.f, (to*AttackFps - c.start)/CutFrames));
+            if (t1 <= t0) continue;
+            float roll = c.roll*DEG2RAD, pitch = c.pitch*DEG2RAD, sweep = c.to > c.from ? 1.f : -1.f;
+            for (float deg = c.from + (c.to - c.from)*t0; sweep*(c.from + (c.to - c.from)*t1 - deg) > 0; deg += sweep*2) {
+                for (int k = 0; k < 6; k++) {
+                    float r = CutRadius + GetRandomValue(-110, 40)/10.f, a = deg*DEG2RAD;
+                    float x = r*std::cos(a), v = r*std::sin(a), up = v*std::cos(pitch), z = v*std::sin(pitch);
+                    float xr = x*std::cos(roll) - up*std::sin(roll), yr = x*std::sin(roll) + up*std::cos(roll);
+                    float s = 1/(1 - z/CutDepth);                    // Perspective: nearer is bigger
+                    Vector2 at{p.position.x + facing*(CutAhead + xr*s), p.position.y - CutHeight - yr*s*CutSquash};
+                    float band = (r - (CutRadius - 11))/15;            // 1 at the cutting edge, 0 inside
+                    Color col = band > .75f ? Color{255, 255, 255, 255} : band > .55f ? Color{191, 238, 255, 255}
+                              : band > .3f ? Color{79, 143, 255, 255} : band > .12f ? Color{29, 67, 196, 255} : Color{5, 6, 12, 255};
+                    // Drifts along the swing and a little outward
+                    float tx = -std::sin(a)*sweep, ty = std::cos(a)*sweep;
+                    Vector2 vel{facing*(tx*40 + std::cos(a)*20) + GetRandomValue(-15, 15), -(ty*40 + std::sin(a)*20)*0.6f + GetRandomValue(-15, 15)};
+                    motes.push_back({at, vel, 0, GetRandomValue(30, 55)/100.f, col, (1 + GetRandomValue(0, 15)/10.f)*s, z});
+                }
+            }
+        }
+    }
+    void beginUlt(Player& p) {
+        p.skills[Ultimate].start(UltCooldown);
+        queued = false;
+        nextCombo = 0;
+        burstDone = false;
+        enter(State::UltStart);
     }
 
 public:
     Enjin() {
-        idle = load("idle"); walk = load("walking"); jump = load("jump"); dash = load("dash");
-        guard = load("block"); perfect = load("perfect_block"); hurt = load("hurt");
+        plain.load(""); burning.load("ult_");
         death = load("death"); ash = load("ash"); parryFlash = load("parry_flash");
-        guardSwap[0] = load("block_a_to_b"); guardSwap[1] = load("block_b_to_a");
-        guardWalk[0] = load("block_walk_a"); guardWalk[1] = load("block_walk_b");
-        swapWalk[0] = load("block_a_to_b_walk"); swapWalk[1] = load("block_b_to_a_walk");
-        for (int i = 0; i < ComboCount; i++) attack[i] = load(("attack" + std::to_string(i + 1)).c_str());
+        ultStart = load("ult_activate");
     }
     ~Enjin() override {
-        for (const Texture2D& t : {idle, walk, jump, dash, guard, guardSwap[0], guardSwap[1], guardWalk[0], guardWalk[1], swapWalk[0], swapWalk[1], perfect, hurt, death, ash, parryFlash}) UnloadTexture(t);
-        for (const Texture2D& t : attack) UnloadTexture(t);
+        plain.unload(); burning.unload();
+        for (const Texture2D& t : {death, ash, parryFlash, ultStart}) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
     Enjin& operator=(const Enjin&) = delete;
@@ -214,6 +355,29 @@ public:
         int dir = heldDirection();
         bool click = p.attackPressed && !p.blocking;
         bool wantGuard = p.blocking || p.parryTime > 0;
+        if (ultTime > 0) { ultTime = std::max(0.f, ultTime - dt); if (ultTime <= 0) nextCombo = 0; }
+        updateWaves(enemies, dt);
+
+        // Ultimate: F when it is ready, from anything but a dash or a stagger
+        if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && state != State::UltStart
+            && state != State::Dash && !p.staggered()) beginUlt(p);
+        if (state == State::UltStart) {
+            p.invulnerable = std::max(p.invulnerable, 0.1f);    // Cannot be hurt while casting
+            p.position.x = lastX;
+            p.facing = facing;
+            if (!burstDone && ultStartFrame() >= UltBurstFrame) {
+                burstDone = true;
+                for (Enemy& e : enemies)
+                    if (e.hp > 0 && std::abs(e.x - p.position.x) <= UltBurstRadius) strike(e, UltBurstDamage);
+            }
+            if (stateTime >= ultStartLength()) {
+                ultTime = UltTime;
+                enter(p.position.y < GroundY ? State::Air : State::Idle);
+            }
+            lastX = p.position.x;
+            lastY = p.position.y;
+            return;
+        }
         readHits(p);
 
         // main.cpp has just accepted a Shift press when dashTime is above our own hold value
@@ -246,16 +410,17 @@ public:
             if (dashKeepsCombo) comboTime = 0;              // The combo window starts after the dash
         }
         float f = stateTime*AttackFps;
-        hopping = state == State::Attack && comboStep == ComboCount - 1 && f >= HopStart && f < HopEnd;
+        hopping = state == State::Attack && !ultCombo && comboStep == ComboCount - 1 && f >= HopStart && f < HopEnd;
         if (state == State::Attack) {       // No walking: each attack steps forward by itself
             p.position.x = lastX;
             float prev = f - dt*AttackFps, move = 0;
-            if (comboStep == ComboCount - 1)    // Makes room for the leap
+            if (ultCombo && comboStep == ComboCount - 1) move = 0;     // The flurry stands its ground
+            else if (comboStep == ComboCount - 1)    // Makes room for the leap
                 p.position.x -= facing*BackstepDistance*(stepProgress(f, 0, BackstepTo) - stepProgress(prev, 0, BackstepTo));
             else {
                 float length = float(attackFrames());
                 move = AttackLunge*(stepProgress(f/length, LungeFrom, LungeTo) - stepProgress(prev/length, LungeFrom, LungeTo));
-                if (comboStep == ThrustAttack)
+                if (comboStep == ThrustAttack && !ultCombo)
                     move += ThrustDistance*(stepProgress(f, ThrustFrom, ThrustTo) - stepProgress(prev, ThrustFrom, ThrustTo));
                 float follow = std::min(chase, ChaseSpeed*dt);
                 chase -= follow;
@@ -320,6 +485,8 @@ public:
                 }
         }
 
+        if (state == State::Attack && ultCombo && comboStep == ComboCount - 1) flurryParticles(p, stateTime - dt, stateTime);
+
         guardMoving = guarding() && dir && grounded;
         guardWalkTime = guardMoving ? guardWalkTime + dt : 0;
 
@@ -338,7 +505,7 @@ public:
     }
 
     void updateDead(Player& p, float dt) override {
-        if (state != State::Dead) { enter(State::Dead); guardMoving = false; }
+        if (state != State::Dead) { enter(State::Dead); guardMoving = false; ultTime = 0; }
         else stateTime += dt;
         // Killed in the air: stays thrown back until the feet touch the ground
         if (p.position.y < GroundY) stateTime = std::min(stateTime, deathTimes[0] + deathTimes[1]/2);
@@ -349,29 +516,81 @@ public:
         p.shadow = 1 - stepProgress(ashTime*AshFps, AshBlow, AshFrames - 6);
     }
 
+    void drawWave(const Wave& w) const {
+        float tip = w.tip*DEG2RAD;
+        int flicker = int(w.age*20);
+        for (float deg = -80; deg <= 80; deg += 1.5f) {
+            float a = deg*DEG2RAD, c = std::cos(a);
+            float ahead = WaveRadius*c*WaveBulge, v = WaveRadius*std::sin(a);
+            float y = v*std::cos(tip), z = v*std::sin(tip), s = 1/(1 - z/WaveDepth);
+            float roll = tip/3, x = ahead*s;     // Leans the crescent a little, the way it is tipped
+            float xr = x*std::cos(roll) - y*s*std::sin(roll), yr = x*std::sin(roll) + y*s*std::cos(roll);
+            float width = WaveThickness*std::pow(c, 0.6f)*s;
+            for (float k = 0; k < width; k += 1) {
+                float q = k/width;          // 0 at the leading edge, 1 at the back
+                if (q > .75f && noise(deg, k, float(flicker)) < .45f) continue;   // Ragged black back edge
+                Color col = q < .15f ? WHITE : q < .35f ? Color{191, 238, 255, 255} : q < .6f ? Color{79, 143, 255, 255}
+                          : q < .8f ? Color{29, 67, 196, 255} : Color{5, 6, 12, 255};
+                if (z < 0) col = ColorLerp(col, BLACK, -z/WaveRadius*0.5f);     // The far end is darker
+                DrawRectangleV({std::round(w.x + w.dir*(xr - k)), std::round(w.y - yr)}, {std::max(1.f, s), std::max(1.f, s)}, col);
+            }
+        }
+    }
+    void drawSwirl(const Player& p, bool front) const {
+        if (state != State::UltStart) return;
+        float t = (stateTime - SwirlStart)/SwirlGrow;
+        if (t <= 0 || t >= 1 + SwirlFade/SwirlGrow) return;
+        float grow = stepProgress(t, 0, 1), alpha = t > 1 ? 1 - (t - 1)*SwirlGrow/SwirlFade : 1;
+        for (const Ribbon& r : swirl) {
+            float radius = 6 + r.reach*grow, roll = r.roll*DEG2RAD, start = r.phase + t*r.spin;
+            for (float deg = 0; deg < r.span; deg += 1.5f) {
+                float a = (start + deg)*DEG2RAD, f = deg/r.span;
+                float x = radius*std::cos(a), z = radius*std::sin(a), y = z*r.flat - r.drop;
+                if ((z > 0) != front) continue;                 // The near half goes over Enjin
+                float xr = x*std::cos(roll) - y*std::sin(roll), yr = x*std::sin(roll) + y*std::cos(roll);
+                float s = 1/(1 - z/SwirlDepth), w = r.width*std::sin(PI*f)*s;
+                for (float k = 0; k < w; k += 1) {
+                    float q = k/w;
+                    Color col = q < .12f ? Color{191, 238, 255, 255} : q < .3f ? Color{79, 143, 255, 255}
+                              : q < .6f ? Color{29, 67, 196, 255} : q < .8f ? Color{22, 48, 126, 255} : Color{5, 6, 12, 255};
+                    if (!front) col = ColorLerp(col, BLACK, 0.35f);
+                    DrawRectangleV({std::round(p.position.x + xr), std::round(p.position.y - yr + k)}, {std::max(1.f, s), std::max(1.f, s)}, Fade(col, alpha));
+                }
+            }
+        }
+    }
+    void drawMotes(bool front) const {
+        for (const Mote& m : motes) {
+            if ((m.z >= 0) != front) continue;
+            Color c = front ? m.color : ColorLerp(m.color, BLACK, 0.45f);    // Farther: darker
+            DrawRectangleV({std::round(m.pos.x), std::round(m.pos.y)}, {m.size, m.size}, Fade(c, (front ? 1 : 0.8f)*(1 - m.age/m.life)));
+        }
+    }
     void draw(const Player& p) const override {
-        const Texture2D* sheet = &idle;
+        const Skin& s = skin();
+        const Texture2D* sheet = &s.idle;
         int frame = 0;
         switch (state) {
             case State::Idle: frame = int(stateTime*6)%6; break;
-            case State::Walk: sheet = &walk; frame = int(stateTime*10)%6; break;
-            case State::Land: sheet = &jump; frame = JumpLand; break;
+            case State::Walk: sheet = &s.walk; frame = int(stateTime*10)%6; break;
+            case State::Land: sheet = &s.jump; frame = JumpLand; break;
+            case State::UltStart: sheet = &ultStart; frame = ultStartFrame(); break;
             case State::Air:
-                sheet = &jump;
+                sheet = &s.jump;
                 frame = p.verticalSpeed < -JumpSpeed*0.6f ? JumpTakeoff
                       : p.verticalSpeed < -JumpSpeed*0.2f ? JumpRise
                       : p.verticalSpeed <  JumpSpeed*0.2f ? JumpApex : JumpFall;
                 break;
             case State::Dash:
-                sheet = &dash;
+                sheet = &s.dash;
                 frame = std::min(DashStart + int(stateTime*DashFps), DashFrames - 1);
                 break;
             case State::Attack:
-                sheet = &attack[comboStep];
+                sheet = &attackSheet();
                 frame = std::min(int(stateTime*AttackFps), attackFrames() - 1);
                 break;
             case State::Hurt:
-                sheet = &hurt;
+                sheet = &s.hurt;
                 frame = std::min(int(stateTime*HurtFps), HurtFrames - 1);
                 break;
             case State::Dead: {
@@ -381,29 +600,29 @@ public:
                 else { sheet = &ash; frame = std::min(int(t*AshFps), AshFrames - 1); }
             } break;
             case State::Guard:
-                sheet = &guard;
+                sheet = &s.guard;
                 frame = std::min(int(stateTime*GuardFps), RaiseFrames - 1);
                 break;
             case State::GuardHit:
-                sheet = &guardSwap[swapFrom];
+                sheet = &s.guardSwap[swapFrom];
                 frame = std::min(int(stateTime*GuardFps), SwapFrames - 1);
                 break;
             case State::Perfect:
-                sheet = &perfect;
+                sheet = &s.perfect;
                 frame = std::min(int(stateTime*GuardFps), PerfectFrames - 1);
                 break;
             case State::Lower:          // The raise played backwards
-                sheet = &guard;
+                sheet = &s.guard;
                 frame = std::max(0, LowerFrames - 1 - int(stateTime*GuardFps));
                 break;
         }
         // Walking moves the legs under the raised sword
         int step = int(guardWalkTime*10)%6, row = 0;
         if (guardMoving && state == State::GuardHit && frame < SwapFrames - 1) {
-            sheet = &swapWalk[swapFrom];    // One column per swap frame, one row per step
+            sheet = &s.swapWalk[swapFrom];    // One column per swap frame, one row per step
             row = step;
         } else if (guardMoving && (state == State::GuardHit || frame == RaiseFrames - 1)) {
-            sheet = &guardWalk[guardHand];
+            sheet = &s.guardWalk[guardHand];
             frame = step;
         }
         // A negative source width flips the sprite horizontally
@@ -411,7 +630,13 @@ public:
         Rectangle source{frame*FrameSize, row*FrameSize, FrameSize*p.facing, FrameSize};
         Rectangle dest{std::round((p.position.x - size/2)*3)/3,
                        std::round((p.position.y + FootOffset - FootRow*SpriteScale - hop)*3)/3, size, size};
+        drawMotes(false);       // The far side of the flurry's cuts goes behind Enjin
+        drawSwirl(p, false);
         DrawTexturePro(*sheet, source, dest, {0, 0}, 0, WHITE);
+        drawSwirl(p, true);
+
+        for (const Wave& w : waves) drawWave(w);
+        drawMotes(true);
 
         int flash = int(parryAge/ParryFrameTime);
         if (parryAge >= 0 && flash < ParryFrames)
