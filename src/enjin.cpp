@@ -5,7 +5,7 @@
 // Enjin - oni samurai. Run with: main.exe --hero enjin
 // main.cpp owns walking, jumping, guarding and stamina; this file adds the sprites,
 // the 5-hit combo, the guard animations and Enjin's own dash on top of that.
-// Ultimate (F): a burst that hurts everyone close, then 20 s of a black-blue flaming sword
+// Skill 1 (Q): a burst that hurts everyone close, then 20 s of a black-blue flaming sword
 // with its own 5-hit combo.
 namespace {
 constexpr float FrameSize = 256;        // Every frame of every sheet is 256x256
@@ -57,7 +57,7 @@ constexpr int ParryFrames = 8;
 constexpr float ParryFrameTime = 0.016f;
 constexpr float ParryReach = 18, ParryHeight = 10, ParrySize = 96;   // Where the blades meet; drawn size
 
-// Ultimate
+// Skill 1 (Q): the burning sword. Its names still say "ult"; the F slot is free for a new ultimate
 constexpr float UltTime = 20, UltCooldown = 45;     // Seconds of the burning sword; cooldown from the cast
 // The cast, seconds per frame: a slow draw (0-4), holds the sword out while the swirl grows (5-8),
 // flash and burst (9-14), back to the idle pose
@@ -328,7 +328,7 @@ class Enjin final : public Character {
         }
     }
     void beginUlt(Player& p) {
-        p.skills[Ultimate].start(UltCooldown);
+        p.skills[SkillQ].start(UltCooldown);
         queued = false;
         nextCombo = 0;
         burstDone = false;
@@ -358,8 +358,8 @@ public:
         if (ultTime > 0) { ultTime = std::max(0.f, ultTime - dt); if (ultTime <= 0) nextCombo = 0; }
         updateWaves(enemies, dt);
 
-        // Ultimate: F when it is ready, from anything but a dash or a stagger
-        if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && state != State::UltStart
+        // Skill 1: Q when it is ready, from anything but a dash or a stagger
+        if (IsKeyPressed(KEY_Q) && p.skills[SkillQ].ready() && state != State::UltStart
             && state != State::Dash && !p.staggered()) beginUlt(p);
         if (state == State::UltStart) {
             p.invulnerable = std::max(p.invulnerable, 0.1f);    // Cannot be hurt while casting
