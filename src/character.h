@@ -76,6 +76,7 @@ struct Character {
     virtual float onHurt(Vector2 /*contact*/) { return 0; }
     virtual void drawScreenEffects() const {} // Screen space, behind the HUD.
     virtual void updateDead(Player&, float) {}  // Runs instead of update() after the player dies: death animation
+    virtual void onRevive() {}  // New instance after resetting a defeated player.
     virtual void draw(const Player&) const = 0;
     virtual ~Character() = default;
 };

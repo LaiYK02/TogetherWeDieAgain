@@ -16,7 +16,7 @@
 *         Shortest example: sorcerer_supreme.cpp. With sprites and combo: enjin.cpp.
 *      d. Register it at the bottom:  RegisterCharacter<MyHero> registration("my_hero");
 *      e. In main.cpp, put the same id in a nullptr slot of heroSlots[] (keys 1-4).
-*         1 = sorcerer_supreme, 2 = enjin, 3 = elf_archer, 4 = free
+*         1 = sorcerer_supreme, 2 = enjin, 3 = elf_archer, 4 = wargreymon
 *
 *   3. RULES FOR YOUR HERO FILE
 *      - Use the dt given to update() for all timers and movement, NOT GetFrameTime().
@@ -194,7 +194,7 @@ bool sees(const Enemy& e,const Player& p,int layer) {
         && std::abs(p.position.y-RestY)<=50;
 }
 // Keys 1-4 pick these heroes. To add one, put its RegisterCharacter id in a free slot.
-const char* const heroSlots[]={"sorcerer_supreme","enjin","elf_archer",nullptr};
+const char* const heroSlots[]={"sorcerer_supreme","enjin","elf_archer","wargreymon"};
 CharacterFactory findHero(const char* id) {
     if(id) for(const auto& entry:characters())
         if(std::strcmp(id,entry.id)==0) return entry.create;
@@ -639,7 +639,12 @@ int main(int argc,char** argv) {
     float time=0;
     while(!WindowShouldClose()){
         float dt=std::min(GetFrameTime(),1.f/30);
-        if(IsKeyPressed(KEY_T)){ arena=Arena{}; hero.reset(factory()); }
+        if(IsKeyPressed(KEY_T)){
+            bool wasDead=arena.player.hp<=0;
+            arena=Arena{};
+            hero.reset(factory());
+            if(wasDead) hero->onRevive();
+        }
         for(int i=0;i<4;i++) if(IsKeyPressed(KEY_ONE+i) && arena.player.hp>0) {
             CharacterFactory next=findHero(heroSlots[i]);
             if(!next || next==factory) continue;    // Empty slot or already playing this hero
