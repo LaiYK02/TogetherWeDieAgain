@@ -7,6 +7,9 @@
 namespace {
 constexpr float Scale = 0.375f, FootRow = 192, GroundOffset = 22;
 constexpr float DeckY = 264, WorldWidth = 640, SkullHeight = 32, SkullHalfWidth = 9;
+// Keep the caster below the controls panel and low enough to aim at skeletons on the pier.
+constexpr float FlightTop = 140, FlightBottom = DeckY - GroundOffset - 8;
+constexpr float FlightSpeed = 110, SideMargin = 17;
 constexpr float ComboWindow = 0.65f, MissileSpeed = 300, MissileRange = 196, BeamRange = 326;
 
 struct Cast {
@@ -18,8 +21,8 @@ constexpr Cast Casts[] = {{6, 2, 15, .045f, .070f}, {6, 2, 17, .045f, .075f},
 
 struct Sheet {
     Texture2D texture{};
-    int frames;
-    Sheet(const char* name, int count) : frames(count) {
+    int frames, rows;
+    Sheet(const char* name, int count, int rowCount=1) : frames(count), rows(rowCount) {
         std::string path = std::string(GetApplicationDirectory()) + "resources/sorcerer_supreme/" + name + ".png";
         texture = LoadTexture(path.c_str());
         if (texture.id) SetTextureFilter(texture, TEXTURE_FILTER_POINT);
@@ -27,9 +30,10 @@ struct Sheet {
     Sheet(const Sheet&) = delete;
     Sheet& operator=(const Sheet&) = delete;
     ~Sheet() { if (texture.id) UnloadTexture(texture); }
-    void draw(int frame, int facing, Rectangle dest, Color tint = WHITE) const {
+    void draw(int frame, int facing, Rectangle dest, int row=0) const {
         float width = float(texture.width / frames);
-        DrawTexturePro(texture, {frame*width, 0, facing*width, float(texture.height)}, dest, {0,0}, 0, tint);
+        float height = float(texture.height / rows);
+        DrawTexturePro(texture, {frame*width, row*height, facing*width, height}, dest, {0,0}, 0, WHITE);
     }
 };
 
@@ -68,6 +72,54 @@ bool touches(const Enemy& e, float start, float end, float y, float radius) {
 void damage(Enemy& e, int amount) { e.hp = std::max(0, e.hp-amount); }
 
 enum class Defense { Idle, Raising, Predict, Barrier, Recover, Return };
+constexpr float HealRadius=160, HealRelease=.42f, HealDuration=.72f, HealCooldown=8;
+constexpr int HealAmount=35;
+constexpr Color HealGreen{102,255,0,255}, HealHighlight{215,255,166,255}; // #66FF00 and its highlight
+struct Restoration {
+    Vector2 position;
+    int amount;
+};
+
+Vector2 radial(Vector2 center,float r,float angle) {
+    return {center.x+r*std::cos(angle),center.y+r*std::sin(angle)};
+}
+void healingCross(Vector2 pos,float r,float opacity) {
+    Color light=Fade(HealHighlight,opacity);
+    DrawCircleV(pos,r*1.45f,Fade(HealGreen,opacity*.65f));
+    DrawLineEx({pos.x-r,pos.y},{pos.x+r,pos.y},r*.64f,light);
+    DrawLineEx({pos.x,pos.y-r},{pos.x,pos.y+r},r*.64f,light);
+}
+
+// Two counter-rotating rings with petal-shaped chords and luminous hour marks.
+void healingSeal(Vector2 center,float radius,float angle,float opacity) {
+    if (radius<2 || opacity<=0) return;
+    Color light=Fade(HealHighlight,opacity), green=Fade(HealGreen,opacity*.85f);
+    DrawCircleV(center,radius,Fade({37,128,0,255},opacity*.23f));
+    if (radius>32) {
+        for (int k=1;k<=4;k++)
+            DrawRing(center,radius-4*k,radius+2*k,0,360,96,Fade(HealGreen,opacity*.08f));
+        for (int i=0;i<12;i++) {
+            float a=angle+i*PI/6;
+            Vector2 inner=radial(center,radius*.48f,a), outer=radial(center,radius*.78f,a);
+            for (int side:{-1,1}) {
+                Vector2 corner=radial(center,radius*.62f,a+side*.105f);
+                DrawLineEx(inner,corner,1,green);
+                DrawLineEx(corner,outer,1,light);
+            }
+        }
+    }
+    DrawRing(center,radius-2,radius,0,360,96,Fade(HealGreen,opacity));
+    DrawRing(center,radius*.88f-1,radius*.88f,0,360,96,green);
+    for (int i=0;i<12;i++) {
+        float a=angle+i*PI/6;
+        DrawLineEx(radial(center,radius*.9f,a),radial(center,radius,a),2,light);
+        DrawRing(center,radius*.94f-1,radius*.94f,a*RAD2DEG+6,a*RAD2DEG+24,8,green);
+        Vector2 tip=radial(center,radius*.86f,a-2*angle);
+        for (int side:{-1,1})
+            DrawLineEx(tip,radial(center,radius*.42f,a-2*angle+side*PI/4),1,green);
+        if (i%3==0) healingCross(tip,std::min(4.f,radius*.08f),opacity);
+    }
+}
 constexpr float PredictWindow=.15f, LookAhead=.14f, MissRecovery=.17f;
 constexpr float ReturnTime=.60f, ReturnImpact=.32f;
 struct ReturnSpell {
@@ -101,15 +153,24 @@ bool shieldContact(const Player& p, Vector2 from, Vector2 to, Vector2& contact) 
 class SorcererSupreme final : public Character {
     Sheet idle{"sorcerer_supreme_idle",8}, air{"sorcerer_supreme_air",8}, walk{"sorcerer_supreme_walking",6};
     Sheet first{"sorcerer_supreme_attack1",6}, second{"sorcerer_supreme_attack2",6}, third{"sorcerer_supreme_attack3",8};
+    Sheet hover{"sorcerer_supreme_hover",8}, glide{"sorcerer_supreme_flight",8};
+    Sheet flightGuard{"sorcerer_supreme_flight_guard",12}, flightDash{"sorcerer_supreme_flight_dash",16};
+    Sheet airFirst{"sorcerer_supreme_air_attack1",6}, airSecond{"sorcerer_supreme_air_attack2",6}, airThird{"sorcerer_supreme_air_attack3",8};
     Sheet boltArt{"golden_missile",8}, beamArt{"golden_beam",8}, sealArt{"casting_seal",8};
     Sheet dashArt{"sorcerer_supreme_dash",16}, airDashArt{"sorcerer_supreme_air_dash",16}, portalArt{"blink_portal",16};
     Sheet guardArt{"sorcerer_supreme_guard",12}, airGuardArt{"sorcerer_supreme_air_guard",12};
+    Sheet guardWalkArt{"sorcerer_supreme_guard_walk",6,5};
     Sheet barrierArt{"golden_barrier",16};
+    Sheet healArt{"sorcerer_supreme_heal",12,3};
+    float healCast=-1, pulseAge=-1;
+    Vector2 pulseCenter{};
+    std::vector<Restoration> restorations;
     Defense defense=Defense::Idle;
     float defenseTime=0;
     ReturnSpell counter;
     Blink blink, closing;
     std::array<const Sheet*,3> casts{{&first,&second,&third}};
+    std::array<const Sheet*,3> airCasts{{&airFirst,&airSecond,&airThird}};
     std::vector<Missile> missiles;
     std::vector<Ember> embers;
     Beam beam;
@@ -117,6 +178,7 @@ class SorcererSupreme final : public Character {
     int seenHits = -1;  // Last Player::hurtHits; -1 = not read yet
     float castTime = 0, comboTime = 0, walkTime = 0, idleTime = 0;
     bool released = false, walking = false;
+    bool flying = false, gliding = false;
     // Shared movement runs first. Keep only the last movement state, so damage,
     // parries and other changes to Player survive a cast.
     struct Motion {
@@ -168,12 +230,18 @@ class SorcererSupreme final : public Character {
         else if (defense==Defense::Recover && defenseTime>=MissRecovery) setDefense(Defense::Idle);
     }
 
+    int walkFrame() const { return int(walkTime*10)%walk.frames; }
+
     void drawDefense(const Player& p,Rectangle sprite) const {
-        const Sheet& body=p.position.y<DeckY-GroundOffset?airGuardArt:guardArt;
         int frame=4+int(idleTime*8)%8;
         if (defense==Defense::Raising) frame=std::min(3,int(defenseTime*40));
         if (defense==Defense::Recover) frame=3-std::min(3,int(defenseTime/MissRecovery*4));
-        body.draw(frame,p.facing,sprite);
+        // Columns follow the normal stride. Rows 0-3 raise/lower the arms, row 4 holds.
+        if (flying) flightGuard.draw(frame,p.facing,sprite);
+        else if (p.position.y<DeckY-GroundOffset) airGuardArt.draw(frame,p.facing,sprite);
+        else if (walking && defense!=Defense::Return)
+            guardWalkArt.draw(walkFrame(),p.facing,sprite,std::min(frame,4));
+        else guardArt.draw(frame,p.facing,sprite);
         if (defense==Defense::Barrier) {
             Vector2 c=shieldCenter(p);
             barrierArt.draw(int(idleTime*32)%16,p.facing,{c.x-20.5f,c.y-38,41,76});
@@ -210,11 +278,11 @@ class SorcererSupreme final : public Character {
 
     void beginBlink(const Player& p,float dt) {
         blink.dir=p.facing;
-        blink.start=haveMotion?lastMotion.position.x:std::max(17.f,std::min(623.f,p.position.x-320*p.facing*dt));
+        blink.start=haveMotion?lastMotion.position.x:std::max(SideMargin,std::min(WorldWidth-SideMargin,p.position.x-320*p.facing*dt));
         blink.y=haveMotion?lastMotion.position.y:p.position.y;
         if (p.verticalSpeed<0 && blink.y>=DeckY-GroundOffset) blink.y=p.position.y;
         blink.airborne=blink.y<DeckY-GroundOffset || p.verticalSpeed<0;
-        blink.end=std::max(17.f,std::min(623.f,blink.start+blink.dir*BlinkDistance));
+        blink.end=std::max(SideMargin,std::min(WorldWidth-SideMargin,blink.start+blink.dir*BlinkDistance));
         float inset=std::min(18.f,std::abs(blink.end-blink.start)*.2f);
         blink.entry=blink.start+blink.dir*inset;
         blink.exit=blink.end-blink.dir*inset;
@@ -278,8 +346,102 @@ class SorcererSupreme final : public Character {
         float screenStart=blink.dir>0?lo:256-hi;
         Rectangle src{frame*256.f+lo,0,(hi-lo)*blink.dir,256};
         Rectangle dst{sprite.x+screenStart*Scale,sprite.y,(hi-lo)*Scale,sprite.height};
-        const Sheet& pose=blink.airborne?airDashArt:dashArt;
+        const Sheet& pose=flying ? flightDash : (blink.airborne ? airDashArt : dashArt);
         DrawTexturePro(pose.texture,src,dst,{0,0},0,WHITE);
+    }
+
+    void updateFlight(Player& p,float dt) {
+        // movePlayer already applied jumping, gravity and A/D. Integrate from the
+        // previous pose once, so a diagonal input never adds a second horizontal step.
+        const Vector2 from=haveMotion?lastMotion.position:p.position;
+        int dx=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
+        int dy=int(IsKeyDown(KEY_S))-int(IsKeyDown(KEY_W));
+        if (p.staggered()) dx=dy=0;
+        float step=FlightSpeed*dt*(p.blocking ? .5f : 1.f);
+        if (dx && dy) step*=.70710678f;
+        if (haveMotion)
+            p.position.x=std::max(SideMargin,std::min(WorldWidth-SideMargin,from.x+dx*step));
+        p.verticalSpeed=0;
+        if (from.y>FlightBottom) p.position.y=std::max(FlightBottom,from.y-step);
+        else p.position.y=std::max(FlightTop,std::min(FlightBottom,from.y+dy*step));
+        if (dt>0) gliding=p.position.x!=from.x;
+    }
+
+    void releaseHeal(Player& p) {
+        p.skills[SkillE].start(HealCooldown);
+        pulseAge=0;
+        pulseCenter=p.position;
+        restorations.clear();
+        auto restore=[&](Player& target) {
+            if (target.hp<=0 || target.hp>=100) return;
+            float dx=target.position.x-pulseCenter.x, dy=target.position.y-pulseCenter.y;
+            if (dx*dx+dy*dy>HealRadius*HealRadius) return;
+            int amount=std::min(HealAmount,100-target.hp);
+            target.hp+=amount;
+            restorations.push_back({target.position,amount});
+        };
+        restore(p);
+        for (auto it=p.teammates.begin();it!=p.teammates.end();++it) {
+            Player* ally=*it;
+            if (ally && ally!=&p && std::find(p.teammates.begin(),it,ally)==it) restore(*ally);
+        }
+    }
+
+    void drawHealingField(const Player& p) const {
+        if (healCast>=0 && healCast<HealRelease) {
+            float t=healCast/HealRelease;
+            healingSeal(p.position,HealRadius,-t*.35f,t*.55f);
+            for (int i=0;i<24;i++) {
+                float distance=std::fmod(i*.37f+1-t,1.f);
+                Vector2 point=radial(p.position,16+distance*84,i*2.4f+t*2);
+                DrawCircleV(point,1.5f,Fade(HealGreen,1-distance));
+            }
+        }
+        if (pulseAge<0) return;
+        float fade=1-ease((pulseAge-.32f)/.65f);
+        float r=HealRadius*ease(pulseAge/.36f);
+        healingSeal(pulseCenter,HealRadius,-.35f-pulseAge*.55f,fade);
+        if (r>6) {
+            for (int i=1;i<=5;i++)
+                DrawRing(pulseCenter,std::max(0.f,r-7*i),r,0,360,100,Fade(HealGreen,.10f*fade));
+            DrawRing(pulseCenter,r-6,r,0,360,100,Fade(HealGreen,fade*.75f));
+            DrawRing(pulseCenter,r-2,r,0,360,100,Fade(HealHighlight,fade));
+        }
+        for (int i=0;i<48;i++) {
+            Vector2 pos=radial(pulseCenter,r*(.35f+.63f*std::fmod(i*.618f,1.f)),i*2.4f);
+            pos.y-=pulseAge*22;
+            if (i%5==0 && r>90) healingCross(pos,3,fade);
+            else DrawLineEx(pos,{pos.x,pos.y+2+i%5},1.5f,Fade(HealGreen,fade));
+        }
+    }
+
+    void drawHealingLight(const Player& p) const {
+        if (healCast>=0) {
+            // Two loose streams of sparks following the raised fingertips.
+            float lift=ease(healCast/.31f), fade=1-ease((healCast-HealRelease)/.20f);
+            for (int i=0;i<22;i++) {
+                float age=std::fmod(healCast*2.6f+i*.618f,1.f);
+                float spread=(i%2 ? 3.f : 0.f)+age*(6+14*std::sin(i*2.4f));
+                float x=p.position.x+p.facing*(12+7*lift+spread);
+                float y=p.position.y-3-14*lift+(i%2)*5-age*(14+i%13);
+                float alpha=fade*ease(healCast/.12f)*(1-age*age);
+                DrawRectangle(int(x),int(y),2,2+i%3,Fade(i%4 ? HealGreen : HealHighlight,alpha));
+            }
+        }
+        if (pulseAge<0) return;
+        float fade=1-ease((pulseAge-.55f)/.55f);
+        for (const Restoration& hit:restorations) {
+            Vector2 pos=hit.position;
+            for (int i=0;i<8;i++) {
+                float phase=std::fmod(pulseAge+i/8.f,1.f);
+                float x=pos.x+(i%2?1:-1)*(28+4*std::sin(phase*2*PI));
+                healingCross({x,pos.y+20-55*phase},3.5f,fade*std::sin(phase*PI));
+            }
+            const char* label=TextFormat("+%d",hit.amount);
+            int x=int(pos.x)-MeasureText(label,12)/2,y=int(pos.y-36-pulseAge*20);
+            DrawText(label,x+1,y+1,12,Fade({14,52,5,255},fade));
+            DrawText(label,x,y,12,Fade(HealGreen,fade));
+        }
     }
 
     void holdCastPosition(Player& p, float dt) const {
@@ -289,7 +451,7 @@ class SorcererSupreme final : public Character {
             p.dashTime = 0;
             p.stamina = std::min(100.f, p.stamina + 22.f + 16.f*dt);
         }
-        if (!haveMotion) return; // First update after a hero switch uses the incoming position.
+        if (flying || !haveMotion) return; // Only non-flight casts lock movement.
         p.position.x = lastMotion.position.x;
         p.facing = lastMotion.facing;
         const float ground = DeckY - GroundOffset;
@@ -416,12 +578,17 @@ public:
         return GuardResult::Intercepted;
     }
 
-    void updateDead(Player&,float dt) override { advanceClosing(dt); }
+    void updateDead(Player&,float dt) override {
+        flying=gliding=false;
+        healCast=pulseAge=-1;
+        advanceClosing(dt);
+    }
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
         idleTime=std::fmod(idleTime+dt,1.f);
         if (seenHits >= 0 && p.hurtHits != seenHits) {
             // Hurt: cancel the cast, but the combo can go on after the stagger.
+            healCast=-1;
             if (stage >= 0) comboTime = ComboWindow;
             stage = -1;
             buffered = 0;
@@ -429,10 +596,22 @@ public:
         }
         seenHits = p.hurtHits;
         updateDefense(p,enemies,dt);
+        if (IsKeyPressed(KEY_Q) && !p.staggered() && p.skills[SkillQ].ready()) {
+            flying=!flying;
+            gliding=false;
+            p.skills[SkillQ].readyAge=0; // Flash the slot on each toggle, without a cooldown.
+        }
         const bool guarding=defense!=Defense::Idle;
-        const bool clicked = p.attackPressed && !guarding;
+        if (pulseAge>=0) {
+            pulseAge+=dt;
+            if (pulseAge>=1.1f) pulseAge=-1;
+        }
+        if (guarding || blink.active() || p.dodging() || p.staggered()) healCast=-1;
+        else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready() && stage<0 && healCast<0)
+            healCast=0;
+        const bool clicked = p.attackPressed && !guarding && healCast<0;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
-        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked);
+        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked || healCast>=0);
         if (casting) holdCastPosition(p,dt);
         advanceClosing(dt);
         if (!casting && p.dashTime>DashHold && IsKeyPressed(KEY_LEFT_SHIFT)) {
@@ -441,10 +620,21 @@ public:
         }
         bool blinking=blink.active();
         if (blinking) advanceBlink(p,dt);
+        else if (flying && defense!=Defense::Return) updateFlight(p,dt);
+        if (healCast>=0) {
+            float previous=healCast;
+            healCast+=dt;
+            if (previous<HealRelease && healCast>=HealRelease) releaseHeal(p);
+            if (healCast>=HealDuration) healCast=-1;
+        }
+        // Stop stepping at the arena edges and keep the current foot planted during hit stop.
+        if (dt>0) {
+            walking=!flying && !blinking && !casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset
+                && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A)) && (!haveMotion || p.position.x!=lastMotion.position.x);
+            walkTime=walking?std::fmod(walkTime+dt,.6f):0;
+        }
         lastMotion = {p.position,p.verticalSpeed,p.facing,p.dodging()};
         haveMotion = true;
-        walking=!blinking && !casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset-.1f && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A));
-        walkTime=walking?std::fmod(walkTime+dt,.6f):0;
         if (guarding || p.blocking || blinking || p.dodging()) {
             stage=-1;
             nextStage=buffered=0;
@@ -480,13 +670,19 @@ public:
     void draw(const Player& p) const override {
         Rectangle sprite{std::round((p.position.x-128*Scale)*3)/3,
                          std::round((p.position.y+GroundOffset-FootRow*Scale)*3)/3,256*Scale,256*Scale};
+        drawHealingField(p);
         drawPortals(closing);
         drawPortals(blink);
         if (blink.active()) drawBlinkSprite(sprite);
         else if (defense!=Defense::Idle && p.hp>0) drawDefense(p,sprite);
+        else if (healCast>=0) {
+            int row=flying?2:(p.position.y<DeckY-GroundOffset?1:0);
+            healArt.draw(std::min(11,int(healCast*12/HealDuration)),p.facing,sprite,row);
+        }
         else if (stage>=0) {
             const Cast& c=Casts[stage];
-            casts[stage]->draw(std::min(c.frames-1,int(castTime/c.frameTime)),castDir,sprite);
+            const auto& poses=flying?airCasts:casts;
+            poses[stage]->draw(std::min(c.frames-1,int(castTime/c.frameTime)),castDir,sprite);
             Vector2 at=origin(p);
             if (!released || beam.time>0) {
                 float charge=std::min(1.f,castTime/(c.frameTime*c.releaseFrame));
@@ -499,12 +695,17 @@ public:
                 beamArt.draw(int((.12f-beam.time)*64)%8,castDir,
                     {castDir>0?at.x:at.x-length,at.y-height/2,length,height});
             }
-        } else if (walking) walk.draw(int(walkTime*10)%6,p.facing,sprite);
+        } else if (flying) {
+            const Sheet& pose=gliding?glide:hover;
+            sprite.y+=std::sin(idleTime*2*PI)*1.25f;
+            pose.draw(int(idleTime*8)%8,p.facing,sprite);
+        } else if (walking) walk.draw(walkFrame(),p.facing,sprite);
         else {
             const Sheet& pose=p.position.y<DeckY-GroundOffset?air:idle;
             pose.draw(int(idleTime*8)%8,p.facing,sprite);
         }
 
+        drawHealingLight(p);
         for (const Missile& m : missiles) {
             float width=26;
             boltArt.draw(int(m.age*30)%8,m.dir,{m.dir>0?m.tip.x-width:m.tip.x,m.tip.y-6,width,12});

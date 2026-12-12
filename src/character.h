@@ -31,6 +31,9 @@ struct Player {
     Cooldown dash;          // Shift: main.cpp starts it with its short dash and takes no new Shift
                             // press until it is over. A hero with a longer dash restarts it with that length.
     Cooldown skills[SkillCount];    // Start one with p.skills[SkillQ].start(seconds); main.cpp counts it down
+    // Non-owning party roster. The arena must refresh it when players join or leave.
+    // Empty in solo training. Each ally should appear once.
+    std::vector<Player*> teammates;
     bool staggered() const { return staggerTime > 0; }
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
