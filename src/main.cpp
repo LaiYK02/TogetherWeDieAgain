@@ -262,6 +262,11 @@ void movePlayer(Player& p,float dt) {
 
 void updateEnemies(Arena& a,float dt,Character& hero) {
     Player& p=a.player;
+    auto hitPlayer=[&](int amount,GuardResult guard,Vector2 contact) {
+        int before=p.hp;
+        hurt(p,amount,guard==GuardResult::Standard);
+        if (p.hp<before) a.impact.shake=std::max(a.impact.shake,hero.onHurt(contact));
+    };
     for(size_t index=0;index<a.enemies.size();++index) {
         Enemy& e=a.enemies[index];
         if(e.hp<=0) {
@@ -291,7 +296,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
                 float length=std::max(1.f,std::sqrt(ax*ax+ay*ay));
                 a.arrows.push_back({start,{ax/length*170,ay/length*170},index});
             } else if(guard!=GuardResult::Intercepted && std::abs(dx)<=33 && std::abs(p.position.y-RestY)<20)
-                hurt(p,12,guard==GuardResult::Standard);
+                hitPlayer(12,guard,{p.position.x-7*e.facing,bound(Deck-17.f,p.position.y-10,p.position.y+10)});
             e.cooldown=e.archer?1.35f:0.88f;
         } else if(!e.archer && std::abs(dx)>26) {
             e.x=bound(e.x+e.facing*std::min(40*dt,std::abs(dx)-26),Left,Right);
@@ -303,7 +308,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
         GuardResult guard=hero.intercept(p,{arrow.source,true,from,arrow.pos,arrow.velocity,8,0},a.enemies[arrow.source]);
         if(guard==GuardResult::Intercepted) arrow.pos.x=-20;
         else if(!p.dodging() && CheckCollisionCircles(arrow.pos,2,p.position,10)) {
-            hurt(p,8,guard==GuardResult::Standard); arrow.pos.x=-20;
+            hitPlayer(8,guard,arrow.pos); arrow.pos.x=-20;
         }
     }
     a.arrows.erase(std::remove_if(a.arrows.begin(),a.arrows.end(),[](const Arrow& arrow) {
@@ -640,7 +645,7 @@ int main(int argc,char** argv) {
         updateImpact(arena,step);
         BeginTextureMode(canvas); ClearBackground(BLACK);
         BeginMode2D(viewCamera(fx,arena.player)); render(arena,*hero,art,time); EndMode2D();
-        BeginMode2D(uiCamera); overlay(arena); EndMode2D(); EndTextureMode();
+        BeginMode2D(uiCamera); hero->drawScreenEffects(); overlay(arena); EndMode2D(); EndTextureMode();
         float scale=std::min(GetScreenWidth()/float(W),GetScreenHeight()/float(H));
         BeginDrawing(); ClearBackground(ink(0x1c2835));
         // The finished picture is opaque: copy it as is, or see-through effects turn grey

@@ -62,6 +62,9 @@ struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
     virtual GuardResult intercept(Player&, const IncomingAttack&, const Enemy&) { return GuardResult::Standard; }
+    // Only called on actual HP loss. Return the requested camera shake time in seconds.
+    virtual float onHurt(Vector2 /*contact*/) { return 0; }
+    virtual void drawScreenEffects() const {} // Screen space, behind the HUD.
     virtual void updateDead(Player&, float) {}  // Runs instead of update() after the player dies: death animation
     virtual void draw(const Player&) const = 0;
     virtual ~Character() = default;
