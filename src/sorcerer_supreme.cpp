@@ -120,6 +120,124 @@ struct Restoration {
 Vector2 radial(Vector2 center,float r,float angle) {
     return {center.x+r*std::cos(angle),center.y+r*std::sin(angle)};
 }
+constexpr float BindReach=260, BindRelease=.32f, BindCast=.64f, BindTime=3.f, BindCooldown=12;
+constexpr int BindTicks=6, BindTickDamage=5;
+constexpr float BindInterval=BindTime/BindTicks;
+constexpr Color Wine{76,0,35,255}, Crimson{255,5,43,255}, SealGold{255,192,48,255}, Glint{255,244,210,255};
+
+// Each stroke follows a three-column, five-row grid (ABC, DEF, GHI, JKL, MNO).
+// Spaces lift the pen. The top of each letter points out from the ring.
+void sealScript(Vector2 c,float radius,float phase,float alpha,bool small) {
+    static constexpr const char* letters[]={
+        "BN AEC HL", "MG BFH HN", "AFGIO", "BN DBF JHL",
+        "ANG CI", "AEN CK GHI", "DBFHDM", "AGLC HN",
+        "BN AHF JK", "BGM BIO DF", "AECHN JL", "AGI CO EK"
+    };
+    int count=small?8:12;
+    float unit=radius*.108f;
+    for(int i=0;i<count;i++) {
+        float angle=phase+i*2*PI/count;
+        Vector2 center=radial(c,radius*.656f,angle);
+        Vector2 out{unit*std::cos(angle),unit*std::sin(angle)};
+        Vector2 prev{};
+        bool pen=false;
+        Color ink=Fade(std::cos(angle*2+phase*3)>.56f?Glint:SealGold,alpha);
+        for(const char* s=letters[i];*s;s++) {
+            if(*s==' ') { pen=false; continue; }
+            int index=*s-'A';
+            float x=(index%3-1)*1.28f, y=2-index/3;
+            Vector2 point{center.x+y*out.x-x*out.y,center.y+y*out.y+x*out.x};
+            if(pen) DrawLineEx(prev,point,unit*.70f,ink);
+            prev=point;
+            pen=true;
+        }
+    }
+}
+
+void crimsonSeal(Vector2 c,float radius,float t,float alpha,bool small) {
+    if (radius<.5f) return;
+    DrawCircleV(c,radius*1.22f,Fade(Crimson,.2f*alpha));
+    DrawCircleV(c,radius,Fade(Wine,.94f*alpha));
+    DrawRing(c,radius*.89f,radius,0,360,36,Fade(Crimson,alpha));
+    DrawRing(c,radius*.97f,radius*1.04f,0,360,36,Fade(SealGold,alpha));
+    DrawRing(c,radius*.30f,radius*.37f,0,360,32,Fade(SealGold,alpha));
+    sealScript(c,radius,t*.33f,alpha,small);
+    for(int i=0;i<3;i++) {
+        float angle=i*120+t*RAD2DEG;
+        DrawRing(c,radius*1.10f,radius*1.17f,-angle,-angle+48,8,Fade(SealGold,alpha));
+    }
+    DrawCircleV(c,radius*.31f,Fade(Crimson,alpha));
+    DrawCircleV(c,radius*.14f,Fade(Glint,alpha));
+}
+
+// A stepped noise clock keeps the lightning sharp and freezes it during hit stop.
+float arcNoise(unsigned seed) {
+    seed^=seed>>16;
+    seed*=0x7feb352du;
+    seed^=seed>>15;
+    return (seed&1023)/511.5f-1;
+}
+
+void liveWire(Vector2 a,Vector2 b,float alpha,float width=1) {
+    DrawLineEx(a,b,5*width,Fade(Crimson,alpha*.18f));
+    DrawLineEx(a,b,2.35f*width,Fade(Crimson,alpha));
+    DrawLineEx(a,b,.85f*width,Fade(Glint,alpha));
+}
+
+void lightning(Vector2 a,Vector2 b,unsigned seed,float alpha) {
+    Vector2 prev=a;
+    float dx=b.x-a.x,dy=b.y-a.y;
+    float scale=3.4f/std::max(1.f,std::hypot(dx,dy));
+    for(int i=1;i<=8;i++) {
+        float u=i/8.f;
+        float offset=i==8?0:scale*arcNoise(seed+i);
+        Vector2 point{a.x+dx*u-dy*offset,a.y+dy*u+dx*offset};
+        point.y=std::min(point.y,DeckY-1);
+        liveWire(prev,point,alpha);
+        if(i==3 || i==6) {
+            float sign=offset>0?1.f:-1.f;
+            Vector2 fork{point.x-dy*scale*sign+dx*.09f,point.y+dx*scale*sign+dy*.09f};
+            fork.y=std::min(fork.y,DeckY-1);
+            liveWire(point,fork,alpha*.86f,.62f);
+            liveWire(fork,{fork.x+dx*.19f,std::min(fork.y+dy*.19f,DeckY-1)},alpha*.75f,.45f);
+        }
+        prev=point;
+    }
+}
+
+void drawBinding(float x,float remaining) {
+    float t=BindTime-remaining, snap=ease(t/.18f), release=1-ease(remaining/.22f);
+    float alpha=ease(t/.08f)*(1-release);
+    unsigned tick=unsigned(t*16)+unsigned(x)*37;
+    Vector2 c{x,DeckY-17};
+    float pulse=1-ease(std::fmod(t,BindInterval)/.14f);
+    for(int side:{-1,1}) {
+        Vector2 anchor{x+side*(17+10*(1-snap)+8*release),c.y-3};
+        Vector2 foot{x-side*9,DeckY-3};
+        float intensity=.78f+.22f*arcNoise(tick+side);
+        Vector2 tip{anchor.x+(foot.x-anchor.x)*snap,anchor.y+(foot.y-anchor.y)*snap};
+        lightning(anchor,tip,tick*29+side*97,alpha*intensity);
+        if(tick%5<2 || t<.33f || release>0)
+            lightning(anchor,{x+side*18,c.y-16},tick*17+side,alpha*.85f);
+        crimsonSeal(anchor,7.6f+1.1f*pulse,side*t*3,alpha,true);
+        liveWire({foot.x-4,foot.y},{foot.x+4,foot.y},alpha*snap);
+    }
+    if(t>.18f && t<.36f) {
+        float u=(t-.18f)/.18f;
+        DrawRing(c,10+15*u,12+15*u,0,360,48,Fade(Crimson,1-u));
+        DrawRing(c,12+15*u,13+15*u,0,360,48,Fade(SealGold,1-u));
+    }
+    // Radial shards on lock and break, with sparse crackle between them.
+    float burst=release>0?release:ease((t-.16f)/.26f);
+    for(int i=0;i<22;i++) {
+        if(burst>=1 && arcNoise(tick*19+i)<.68f) continue;
+        float a=i*2.4f, r=13+(burst<1?burst*(9+i%13):5*arcNoise(tick+i));
+        if(radial(c,r+5,a).y>=DeckY) continue;
+        liveWire(radial(c,r,a),radial(c,r+(burst<1?5:2),a),
+                 burst<1?4*burst*(1-burst):alpha*.7f,.64f);
+    }
+}
+
 void healingCross(Vector2 pos,float r,float opacity) {
     Color light=Fade(HealHighlight,opacity);
     DrawCircleV(pos,r*1.45f,Fade(HealGreen,opacity*.65f));
@@ -431,6 +549,67 @@ class SorcererSupreme final : public Character {
         if (from.y>FlightBottom) p.position.y=std::max(FlightBottom,from.y-step);
         else p.position.y=std::max(FlightTop,std::min(FlightBottom,from.y+dy*step));
         if (dt>0) gliding=p.position.x!=from.x;
+    }
+
+    float bindAge=-1, bindMiss=0;
+    int bindDir=1;
+    std::vector<size_t> locks;
+
+    void beginBinding(const Player& p,const std::vector<Enemy>& enemies) {
+        locks.clear();
+        bindDir=p.facing;
+        for(size_t i=0;i<enemies.size();i++) {
+            const Enemy& e=enemies[i];
+            float ahead=(e.x-p.position.x)*bindDir;
+            if(e.hp>0 && e.platform==0 && ahead>=0 && ahead<=BindReach) locks.push_back(i);
+        }
+        std::stable_sort(locks.begin(),locks.end(),[&](size_t a,size_t b){
+            return (enemies[a].x-enemies[b].x)*bindDir<0;
+        });
+        if(locks.size()>5) locks.resize(5);
+        bindMiss=locks.empty()?.65f:0.f;
+        if(!locks.empty()) bindAge=0;
+    }
+
+    void advanceBinding(Player& p,std::vector<Enemy>& enemies,float dt) {
+        float previous=bindAge;
+        bindAge+=dt;
+        if(previous<BindRelease && bindAge>=BindRelease) {
+            bool applied=false;
+            for(size_t index:locks) {
+                if(index>=enemies.size()) continue;
+                Enemy& e=enemies[index];
+                if(e.hp<=0 || e.platform!=0) continue;
+                e.effect={BindTime,e.boss?.5f:0.f,.20f,drawBinding};
+                e.effect.ticksLeft=BindTicks;
+                e.effect.tickDamage=BindTickDamage;
+                e.effect.tickInterval=BindInterval;
+                if(!e.boss) e.windup=0;
+                applied=true;
+            }
+            if(applied) p.skills[SkillR].start(BindCooldown);
+        }
+        if(bindAge>=BindCast) bindAge=-1;
+    }
+
+    void drawBindCast(const Player& p,Rectangle sprite) const {
+        // Gather with both hands, lift, snap forward, then pull the bands taut.
+        int i=std::min(15,int(bindAge*16/BindCast));
+        int row=flying?2:(p.position.y<GroundY?1:0);
+        if(i<3) (flying?flightGuard:row?airGuardArt:guardArt).draw(i,bindDir,sprite);
+        else if(i<8) healArt.draw(i-1,bindDir,sprite,row);
+        else (flying?airThird:third).draw(i-5,bindDir,sprite,flying?0:row);
+        float u=bindAge/BindRelease, alpha=ease(u*4)*ease((BindCast-bindAge)/.21f);
+        Vector2 palm{p.position.x+19*bindDir,p.position.y-4-9*std::sin(PI*fraction(u))};
+        for(int side:{-1,1}) {
+            Vector2 start{palm.x-bindDir*(9+12*ease(u)),palm.y+side*15};
+            lightning(start,palm,unsigned(bindAge*20)*37+side,alpha);
+        }
+        crimsonSeal(palm,(8+6*ease(u))*alpha,u*2.8f,alpha,false);
+        for(int j=0;j<16;j++) {
+            Vector2 pos=radial(palm,11+std::fmod(j*7.3f+u*13,13.f),j*2.4f+u);
+            DrawCircleV(pos,.8f,Fade(j%2?SealGold:Crimson,alpha));
+        }
     }
 
     void releaseHeal(Player& p) {
@@ -799,18 +978,19 @@ public:
         p.verticalSpeed=0;
         p.shadow=1-ease((p.deadTime-ashStart()-(airDeath?0.f:.34f))/ashDuration());
         flying=gliding=false;
-        healCast=pulseAge=-1;
+        bindAge=healCast=pulseAge=-1;
         advanceClosing(dt);
     }
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
         impactAge+=dt;
         idleTime=std::fmod(idleTime+dt,2.f);
+        bindMiss=std::max(0.f,bindMiss-dt);
         bool hit=seenHits>=0 && p.hurtHits!=seenHits;
         recordDamage(p,dt,hit);
         if (hit) {
             // Hurt: cancel the cast, but the combo can go on after the stagger.
-            healCast=-1;
+            bindAge=healCast=-1;
             if (stage >= 0) comboTime = ComboWindow;
             stage = -1;
             buffered = 0;
@@ -833,12 +1013,14 @@ public:
             p.skills[SkillQ].readyAge=0; // Flash the slot on each toggle, without a cooldown.
         }
         const bool guarding=defense!=Defense::Idle;
-        if (guarding || blink.active() || p.dodging() || p.staggered()) healCast=-1;
-        else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready() && stage<0 && healCast<0)
-            healCast=0;
-        const bool clicked = p.attackPressed && !guarding && healCast<0;
+        if (guarding || blink.active() || p.dodging() || p.staggered()) bindAge=healCast=-1;
+        else if (stage<0 && healCast<0 && bindAge<0) {
+            if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready()) healCast=0;
+            else if (IsKeyPressed(KEY_R) && p.skills[SkillR].ready()) beginBinding(p,enemies);
+        }
+        const bool clicked = p.attackPressed && !guarding && healCast<0 && bindAge<0;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
-        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked || healCast>=0);
+        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked || healCast>=0 || bindAge>=0);
         if (casting) holdCastPosition(p,dt);
         advanceClosing(dt);
         if (!casting && p.dashTime>DashHold && IsKeyPressed(KEY_LEFT_SHIFT)) {
@@ -848,6 +1030,7 @@ public:
         bool blinking=blink.active();
         if (blinking) advanceBlink(p,dt);
         else if (flying && defense!=Defense::Return) updateFlight(p,dt);
+        if (bindAge>=0) advanceBinding(p,enemies,dt);
         if (healCast>=0) {
             float previous=healCast;
             healCast+=dt;
@@ -914,6 +1097,12 @@ public:
             return;
         }
         drawHealingField(p);
+        if(bindMiss>0) {
+            int x=int(std::max(2.f,std::min(WorldWidth-62,p.position.x-30)));
+            int y=int(p.position.y-43);
+            DrawText("NO TARGET",x+1,y+1,10,Fade(Wine,ease(bindMiss/.2f)));
+            DrawText("NO TARGET",x,y,10,Fade(Glint,ease(bindMiss/.2f)));
+        }
         drawPortals(closing);
         drawPortals(blink);
         if (impactAge==0)
@@ -924,6 +1113,7 @@ public:
         else if (defense!=Defense::Idle && p.hp>0) drawDefense(p,sprite);
         else if (hurtAge<HurtDuration && p.staggered())
             drawReaction(std::min(7,int(hurtAge*8/HurtDuration)),flying?2:(p.position.y<GroundY?1:0),p.facing,sprite);
+        else if (bindAge>=0) drawBindCast(p,sprite);
         else if (healCast>=0) {
             int row=flying?2:(p.position.y<DeckY-GroundOffset?1:0);
             healArt.draw(std::min(11,int(healCast*12/HealDuration)),p.facing,sprite,row);

@@ -270,6 +270,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
     for(size_t index=0;index<a.enemies.size();++index) {
         Enemy& e=a.enemies[index];
         if(e.hp<=0) {
+            e.effect={};
             e.deadTime+=dt;
             if(e.deadTime>=RespawnTime) {
                 e.hp=EnemyMaxHp; e.deadTime=0; e.windup=0;
@@ -277,12 +278,30 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             }
             continue;
         }
-        e.cooldown=std::max(0.f,e.cooldown-dt);
+        float enemyStep=dt;
+        if(e.effect.remaining>0) {
+            enemyStep-=std::min(dt,e.effect.remaining)*(1-e.effect.speed);
+            e.effect.remaining-=dt;
+            // Periodic hits use world time, without hit stop, knockback or a second damage bonus.
+            while(dt>0 && e.effect.ticksLeft>0 &&
+                  e.effect.remaining<=(e.effect.ticksLeft-1)*e.effect.tickInterval+.00001f) {
+                int loss=std::min(e.hp,e.effect.tickDamage);
+                e.hp-=loss;
+                int side=(--e.effect.ticksLeft%2)?1:-1;
+                a.impact.numbers.push_back({{e.x+side*10,Deck-42.f},{side*18.f,-76},loss,0});
+                a.impact.reactions[index].age=0;
+                if(!e.hp) break;
+            }
+            if(!e.hp) { e.effect={}; continue; }
+            if(e.effect.remaining<=0) e.effect={};
+            if(e.effect.speed==0) continue;
+        }
+        e.cooldown=std::max(0.f,e.cooldown-enemyStep);
         if(!sees(e,p,PierLayer)) { e.windup=0; continue; }
         float dx=p.position.x-e.x;
         e.facing=dx>=0?1:-1;
         if(e.windup>0) {
-            e.windup=std::max(0.f,e.windup-dt);
+            e.windup=std::max(0.f,e.windup-enemyStep);
             GuardResult guard=GuardResult::Standard;
             if(!e.archer) {
                 Vector2 hand{e.x,Deck-17.f}, tip{e.x+33*e.facing,hand.y};
@@ -299,7 +318,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
                 hitPlayer(12,guard,{p.position.x-7*e.facing,bound(Deck-17.f,p.position.y-10,p.position.y+10)});
             e.cooldown=e.archer?1.35f:0.88f;
         } else if(!e.archer && std::abs(dx)>26) {
-            e.x=bound(e.x+e.facing*std::min(40*dt,std::abs(dx)-26),Left,Right);
+            e.x=bound(e.x+e.facing*std::min(40*enemyStep,std::abs(dx)-26),Left,Right);
         } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
     }
     for(Arrow& arrow:a.arrows) {
@@ -343,7 +362,15 @@ void addImpact(Arena& a,size_t index,int damage) {
 bool detectHits(Arena& a,const std::vector<int>& before) {
     bool any=false;
     for(size_t i=0;i<a.enemies.size();i++) {
-        int damage=before[i]-a.enemies[i].hp;
+        Enemy& enemy=a.enemies[i];
+        int damage=before[i]-enemy.hp;
+        if(damage>0 && enemy.effect.bonusDamage>0) {
+            float bonus=damage*enemy.effect.bonusDamage+enemy.effect.carry;
+            int extra=int(std::round(bonus));
+            enemy.effect.carry=bonus-extra;
+            enemy.hp=std::max(0,enemy.hp-extra);
+            damage=before[i]-enemy.hp;
+        }
         if(damage>0) { addImpact(a,i,damage); any=true; }
     }
     return any;
@@ -353,6 +380,7 @@ void updateImpact(Arena& a,float dt) {
     for(size_t i=0;i<a.enemies.size();i++) {
         Reaction& r=fx.reactions[i];
         r.age+=dt;
+        if(a.enemies[i].effect.speed==0) r.push=0;
         a.enemies[i].x=bound(a.enemies[i].x+r.push*dt,Left,Right);
         r.push*=std::exp(-KnockDrag*dt);
     }
@@ -566,6 +594,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         float alpha=e.hp>0?1:1-age/CorpseTime;
         DrawTexturePro(frame,source,dest,{0,0},0,Fade(WHITE,alpha));
         if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
+        if(e.hp>0 && e.effect.draw) e.effect.draw(e.x,e.effect.remaining);
         if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;

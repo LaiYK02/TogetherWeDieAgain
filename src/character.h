@@ -39,11 +39,21 @@ struct Player {
 };
 
 constexpr int EnemyMaxHp = 300;
+// World-time effects belong to the target, even if the caster switches heroes.
+struct EnemyEffect {
+    float remaining=0, speed=1, bonusDamage=0;
+    void (*draw)(float x,float remaining)=nullptr;
+    float carry=0; // Retain fractional bonus damage across successive hits.
+    int ticksLeft=0, tickDamage=0;
+    float tickInterval=0; // Final tick lands at expiry.
+};
 struct Enemy {
     bool archer;
     float x, cooldown = 0, windup = 0;
     int hp = EnemyMaxHp, facing = -1, platform = 0;
     float deadTime = 0;     // Time since it was killed
+    bool boss=false;
+    EnemyEffect effect{};
 };
 
 // A hero can intercept a live attack before its ordinary body-hit check.
