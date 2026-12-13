@@ -636,7 +636,8 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
         if(e.hp>0 && e.effect.draw) e.effect.draw(e.x,e.effect.remaining);
         if(e.hp>0 && stop.spirit)
-            stop.spirit(float(stop.remaining),frame,art.white[e.archer][e.windup>0],source,dest,e.storedDamage);
+            stop.spirit(float(stop.remaining),frame,art.white[e.archer][e.windup>0],source,dest,
+                        e.storedDamage,e.x-stop.casterX);
         if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;

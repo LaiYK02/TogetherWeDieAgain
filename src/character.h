@@ -16,7 +16,8 @@ struct Cooldown {
 struct TimeStop {
     double remaining=0;
     void (*background)(float)=nullptr;
-    void (*spirit)(float,Texture2D,Texture2D,Rectangle,Rectangle,int)=nullptr;
+    void (*spirit)(float,Texture2D,Texture2D,Rectangle,Rectangle,int,float)=nullptr;
+    float casterX=0; // Fixed at release, even if the player crosses a frozen enemy.
 };
 
 // Logical pixels on the single training platform. The position is the orb centre.

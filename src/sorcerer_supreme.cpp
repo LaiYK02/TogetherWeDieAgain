@@ -293,13 +293,16 @@ void drawStoppedWorld(float remaining) {
     }
 }
 
-void drawSpirit(float remaining,Texture2D body,Texture2D mask,Rectangle source,Rectangle dest,int stored) {
+void drawSpirit(float remaining,Texture2D body,Texture2D mask,Rectangle source,Rectangle dest,
+                int stored,float fromCaster) {
     float age=StopDuration-remaining;
     float lift=ease(age/.48f)*ease(remaining/.64f);
     float drift=std::sin(age*2.8f+dest.x*.06f);
-    float dx=(dest.x<288?1:-1)*(10+3*drift)*lift;
-    float dy=-(53+3*std::cos(age*3))*lift;
     Vector2 chest{dest.x+32,dest.y+30};
+    float direction=(fromCaster>0)-(fromCaster<0);
+    float room=direction>0?WorldWidth-SideMargin-chest.x:chest.x-SideMargin;
+    float dx=direction*std::min(28+2.4f*drift,std::max(0.f,room))*lift;
+    float dy=-(42.4f+2.4f*std::cos(age*3))*lift;
     Vector2 soul{chest.x+dx,chest.y+dy};
     DrawTexturePro(mask,source,dest,{0,0},0,Fade(Pine,.48f*lift));
     for(int i=0;i<14;i++) {
@@ -652,7 +655,7 @@ class SorcererSupreme final : public Character {
         float previous=eyeAge;
         eyeAge+=dt;
         if(previous<EyeOpen && eyeAge>=EyeOpen) {
-            p.timeStop={StopDuration,drawStoppedWorld,drawSpirit};
+            p.timeStop={StopDuration,drawStoppedWorld,drawSpirit,p.position.x};
             p.skills[Ultimate].start(EyeCooldown);
             for(Enemy& e:enemies) if(e.hp>0) damage(e,EyeDamage);
         }
