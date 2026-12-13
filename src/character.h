@@ -38,6 +38,7 @@ struct Player {
     bool dodging() const { return dashTime > 0; }   // Cannot be targeted or hit; arrows fly through
 };
 
+constexpr float GuardHoldTime = .16f;
 constexpr int EnemyMaxHp = 300;
 // World-time effects belong to the target, even if the caster switches heroes.
 struct EnemyEffect {
@@ -54,6 +55,7 @@ struct Enemy {
     float deadTime = 0;     // Time since it was killed
     bool boss=false;
     EnemyEffect effect{};
+    float forcedMoveTime=0; // A displacement skill temporarily controls movement and interrupts windup.
 };
 
 // A hero can intercept a live attack before its ordinary body-hit check.
@@ -72,6 +74,9 @@ struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
     virtual GuardResult intercept(Player&, const IncomingAttack&, const Enemy&) { return GuardResult::Standard; }
+    virtual int incomingDamage(int amount) const { return amount; }
+    virtual bool useParryCamera() const { return true; }
+    virtual bool showControlHints() const { return true; }
     // Only called on actual HP loss. Return the requested camera shake time in seconds.
     virtual float onHurt(Vector2 /*contact*/) { return 0; }
     virtual void drawScreenEffects() const {} // Screen space, behind the HUD.

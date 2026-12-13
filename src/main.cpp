@@ -62,6 +62,10 @@
 #include <memory>
 #include <string>
 
+#ifdef _WIN32
+void disableGameWindowIme(void* window);
+#endif
+
 namespace {
 // Game logic uses a 640x360 grid; everything is drawn RenderScale times larger (1920x1080).
 constexpr int W = 640, H = 360, Deck = 264, RenderScale = 3;
@@ -240,7 +244,7 @@ void movePlayer(Player& p,float dt) {
     if(IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && p.stamina>=ParryCost) {
         p.parryTime=ParryWindow; p.stamina-=ParryCost;
     }
-    p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=0.16f && p.stamina>=10;
+    p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=GuardHoldTime && p.stamina>=10;
     if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22 && p.dash.ready()) {
         p.stamina-=22; p.dashTime=0.14f; p.dash.start(0.14f);
     }
@@ -264,13 +268,14 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
     Player& p=a.player;
     auto hitPlayer=[&](int amount,GuardResult guard,Vector2 contact) {
         int before=p.hp;
-        hurt(p,amount,guard==GuardResult::Standard);
+        hurt(p,hero.incomingDamage(amount),guard==GuardResult::Standard);
         if (p.hp<before) a.impact.shake=std::max(a.impact.shake,hero.onHurt(contact));
     };
     for(size_t index=0;index<a.enemies.size();++index) {
         Enemy& e=a.enemies[index];
         if(e.hp<=0) {
             e.effect={};
+            e.forcedMoveTime=0;
             e.deadTime+=dt;
             if(e.deadTime>=RespawnTime) {
                 e.hp=EnemyMaxHp; e.deadTime=0; e.windup=0;
@@ -278,6 +283,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             }
             continue;
         }
+        e.forcedMoveTime=std::max(0.f,e.forcedMoveTime-dt);
         float enemyStep=dt;
         if(e.effect.remaining>0) {
             enemyStep-=std::min(dt,e.effect.remaining)*(1-e.effect.speed);
@@ -296,6 +302,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             if(e.effect.remaining<=0) e.effect={};
             if(e.effect.speed==0) continue;
         }
+        if(e.forcedMoveTime>0) { e.windup=0; continue; }
         e.cooldown=std::max(0.f,e.cooldown-enemyStep);
         if(!sees(e,p,PierLayer)) { e.windup=0; continue; }
         float dx=p.position.x-e.x;
@@ -380,7 +387,7 @@ void updateImpact(Arena& a,float dt) {
     for(size_t i=0;i<a.enemies.size();i++) {
         Reaction& r=fx.reactions[i];
         r.age+=dt;
-        if(a.enemies[i].effect.speed==0) r.push=0;
+        if(a.enemies[i].effect.speed==0 || a.enemies[i].forcedMoveTime>0) r.push=0;
         a.enemies[i].x=bound(a.enemies[i].x+r.push*dt,Left,Right);
         r.push*=std::exp(-KnockDrag*dt);
     }
@@ -434,11 +441,12 @@ void drawImpact(const Impact& fx) {
 }
 // The local player's view. Shakes the world; the slight zoom hides the picture edges while it
 // moves. A perfect block by this player also zooms in on them.
-Camera2D viewCamera(const Impact& fx,const Player& local) {
-    float since=PerfectTime-local.perfectTime;          // Time since the perfect block began
-    float focus=perfectAmount(local)*bound(since/PerfectEaseIn,0,1);
-    float jolt=local.perfectTime>0?PerfectShake*bound(1-since/PerfectShakeTime,0,1):0;
-    float size=fx.stop>0?0:std::max(ShakeSize*fx.shake/ShakeTime,jolt), t=(fx.shake+local.perfectTime)*100;
+Camera2D viewCamera(const Impact& fx,const Player& local,bool showParry) {
+    float parry=showParry?local.perfectTime:0;
+    float since=PerfectTime-parry;
+    float focus=parry>0?perfectAmount(local)*bound(since/PerfectEaseIn,0,1):0;
+    float jolt=parry>0?PerfectShake*bound(1-since/PerfectShakeTime,0,1):0;
+    float size=fx.stop>0?0:std::max(ShakeSize*fx.shake/ShakeTime,jolt), t=(fx.shake+parry)*100;
     float closeUp=bound(local.deadTime/DeathZoomTime,0,1);
     closeUp*=closeUp*(3-2*closeUp);
     float zoom=(1+2*size/H)*(1+PerfectZoom*focus+DeathZoom*closeUp);
@@ -458,13 +466,14 @@ void meter(int x,int y,int width,int height,float amount,unsigned bright,unsigne
     box(x+1,y+1,fill,height-2,bright);
     if(height>=5) DrawRectangle(x+1,y+1,fill,1,Fade(WHITE,.32f));
 }
-void hud(const Player& p) {
+void hud(const Player& p,bool showHints) {
     box(8,8,133,49,0x243444);box(8,8,3,49,0xcfa66c);
     DrawText("HP",16,12,10,ink(0xf1d5b4));
     DrawText(TextFormat("%d / 100",p.hp),69,12,10,RAYWHITE);
     meter(16,24,117,7,p.hp,0xe27168,0x66444b);
     DrawText("MP",16,32,10,ink(0xb7daed));meter(38,34,95,5,p.mana,0x62b5da,0x405667);
     DrawText("ST",16,44,10,ink(0xf1d3a1));meter(38,46,95,5,p.stamina,0xe5b966,0x665b4c);
+    if (!showHints) return;
     box(434,8,198,100,0x243444);box(434,8,3,100,0xcfa66c);
     const char* keys[]={"A D","W / SPACE","S / SHIFT","LMB","RMB","Q E R / F","1 2 3 4","T"};
     const char* actions[]={"Move","Jump","Drop / Dash","Attack","Tap parry / Hold block","Skills / Ultimate","Switch hero","Reset training"};
@@ -607,9 +616,9 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
     }
     drawImpact(a.impact);
 }
-void overlay(const Arena& a) {
+void overlay(const Arena& a,const Character& hero) {
     const Player& p=a.player;
-    hud(p);
+    hud(p,hero.showControlHints());
     skillBar(p);
     if(!p.hp){
         const char* message="You fell";
@@ -626,6 +635,9 @@ int main(int argc,char** argv) {
     if(!factory) { TraceLog(LOG_ERROR,"Unknown hero: %s",chosen); return 1; }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(W*RenderScale,H*RenderScale,"Together We Die Again | Saltwind Pier");
+#ifdef _WIN32
+    disableGameWindowIme(GetWindowHandle());
+#endif
     SetWindowMinSize(W,H); SetTargetFPS(60);
     // A 1080p screen has no room for a title bar around 1920x1080: go borderless instead.
     int monitor=GetCurrentMonitor();
@@ -678,8 +690,8 @@ int main(int argc,char** argv) {
         }
         updateImpact(arena,step);
         BeginTextureMode(canvas); ClearBackground(BLACK);
-        BeginMode2D(viewCamera(fx,arena.player)); render(arena,*hero,art,time); EndMode2D();
-        BeginMode2D(uiCamera); hero->drawScreenEffects(); overlay(arena); EndMode2D(); EndTextureMode();
+        BeginMode2D(viewCamera(fx,arena.player,hero->useParryCamera())); render(arena,*hero,art,time); EndMode2D();
+        BeginMode2D(uiCamera); hero->drawScreenEffects(); overlay(arena,*hero); EndMode2D(); EndTextureMode();
         float scale=std::min(GetScreenWidth()/float(W),GetScreenHeight()/float(H));
         BeginDrawing(); ClearBackground(ink(0x1c2835));
         // The finished picture is opaque: copy it as is, or see-through effects turn grey
