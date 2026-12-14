@@ -13,6 +13,7 @@ constexpr float FieldOpen = .27f, FieldClose = 2.47f, FieldEnd = 2.8f;
 constexpr float FieldRadius = 300*PreviewScale, FieldHeight = 268*PreviewScale;
 constexpr float GaiaRelease=51.f/24, GaiaImpact=2.55f, GaiaLength=4;
 constexpr float HurtLength=.28f;
+constexpr float WalkCycle=.6f, WalkSpeed=110.f; // Match the unguarded speed in movePlayer().
 constexpr int ClawDamage = 30, CrushDamage = 45, GaiaDamage = 120;
 constexpr float FieldCD = 10, CrushCD = 6, TauntCD = 8, GaiaCD = 35;
 constexpr float CrushLaunch=.36f, CrushTravel=.88f, WallHold=.22f;
@@ -148,6 +149,26 @@ struct Art {
     Texture2D claw{}, shield{}, projectile{}, wave{}, mark{}, shock{};
 
     Color flashes[96]{};
+    Texture2D guardStride{};
+
+    // Keep the walk cycle intact for normal movement. On the guard copy,
+    // remove the swinging shield so we can raise it independently of the feet.
+    void prepareGuardStride() {
+        if (!poses[Walk].id || !raised.gear.id || !casting.armor.id) return;
+        Image sheet=LoadImageFromTexture(poses[Walk]);
+        if (!sheet.data) return;
+        for (int n=0;n<24;++n) {
+            int ox=n%6*384, oy=n/6*256;
+            // The raised front boot crosses this region on the first step.
+            for (int y=124;y<212;++y) {
+                int edge=(n>=3 && n<=6 && y>=191)?27:12;
+                int left=std::max(187,std::max(346-y,y+edge));
+                ImageDrawRectangle(&sheet,ox+left,oy+y,256-left,1,BLANK);
+            }
+        }
+        guardStride=LoadTextureFromImage(sheet);
+        UnloadImage(sheet);
+    }
 
     static std::string path(const std::string& name) {
         return std::string(GetApplicationDirectory())+"resources/wargreymon/"+name+".png";
@@ -204,6 +225,7 @@ struct Art {
         if (raised.torso.id)
             bracing.separate(LoadImageFromTexture(raised.torso),gauntlet,sizeof(gauntlet)/sizeof(Vector2));
         casting.split(poses[Jump],3,clawEdge,sizeof(clawEdge)/sizeof(Vector2),true);
+        prepareGuardStride();
         for (int i=0;i<3;i++) gaia[i]=loadGaia(i);
         claw=load("vfx/claw_slash_static");
         shield=load("vfx/team_shield_v11",TEXTURE_FILTER_BILINEAR);
@@ -217,12 +239,15 @@ struct Art {
     ~Art() {
         for (auto t:poses) if (t.id) UnloadTexture(t);
         for (auto t:gaia) if (t.id) UnloadTexture(t);
-        for (auto t:{claw,shield,projectile,wave,mark,shock}) if (t.id) UnloadTexture(t);
+        for (auto t:{claw,shield,projectile,wave,mark,shock,guardStride}) if (t.id) UnloadTexture(t);
     }
-    void body(Action pose,int cell,float x,float y,int dir) const {
+    static void frame(Texture2D sheet,int cell,float x,float y,int dir) {
         Rectangle src{float(cell%6*384),float(cell/6*256),dir*384.f,256};
         Rectangle dst{x-(dir>0?160:224)*Scale,y-224*Scale,384*Scale,256*Scale};
-        DrawTexturePro(poses[pose],src,dst,{0,0},0,WHITE);
+        DrawTexturePro(sheet,src,dst,{0,0},0,WHITE);
+    }
+    void body(Action pose,int cell,float x,float y,int dir) const {
+        frame(poses[pose],cell,x,y,dir);
     }
 };
 
@@ -240,6 +265,7 @@ class WarGreymon final : public Character {
     Action state=Idle, transition=Idle;
     int facing=1, seenHurts=-1, stride=0;
     float age=0, blendTime=0, guard=0, previousPerfect=0;
+    float guardWalkTime=-1; // Negative while the feet are planted.
     float startX=0, lastX=Player{}.position.x;
     int hitSide=1;
     size_t gaiaTarget=0;
@@ -270,6 +296,7 @@ class WarGreymon final : public Character {
     std::vector<Target> targets;
 
     void enter(Action next) {
+        if (next==Block) guardWalkTime=state==Walk?std::fmod(age,WalkCycle):-1.f;
         blendTime=0;
         if ((state==Idle && next==Walk) || (state==Walk && next==Idle)) {
             transition=next==Walk?StartWalk:StopWalk;
@@ -498,7 +525,7 @@ class WarGreymon final : public Character {
         if (state==Idle) return int(age*24)%48;
         if (state==Block) return int(smooth(guard)*12+.5f);
         const Clip& clip=clips[state];
-        float t=state==Walk?std::fmod(age,.6f):age;
+        float t=state==Walk?std::fmod(age,WalkCycle):age;
         for (int k=0;k<6;k++) {
             if (state==Jump && k==3) return 12;
             if (t<clip.times[k]) {
@@ -559,7 +586,17 @@ public:
         if (blendTime>0) blendTime=std::max(0.f,blendTime-dt);
         else age+=dt;
 
-        if (state==Block) guard=unit(guard+(p.blocking || raising?dt:-dt)/.20f);
+        if (state==Block) {
+            guard=unit(guard+(p.blocking || raising?dt:-dt)/.20f);
+            // Match the ordinary walk cycle by distance. Holding block halves
+            // movement speed, and pressing against a wall must not cycle the feet.
+            if (dt>0) {
+                float distance=havePosition?std::abs(p.position.x-lastX):0;
+                if (moving && p.position.y>=Ground && distance>0)
+                    guardWalkTime=std::fmod(std::max(0.f,guardWalkTime)+distance/WalkSpeed,WalkCycle);
+                else guardWalkTime=-1;
+            }
+        }
         if (state==Dash) {
             p.position.x=std::max(Left,std::min(Right,startX+facing*DashDistance*smooth(age/.34f)));
             p.dashTime=.05f;
@@ -597,7 +634,10 @@ public:
         if (finished()) {
             if (state==Dash) p.dashTime=0;
             if (state==Attack && queued) enter(Attack);
-            else { enter(Idle); locomotion(p,moving); }
+            else if (state==Block && guardWalkTime>=0) {
+                enter(Walk);
+                age=guardWalkTime;
+            } else { enter(Idle); locomotion(p,moving); }
         }
         lastX=p.position.x;
         havePosition=true;
@@ -845,7 +885,17 @@ public:
         if (state==Gaia) { drawGaia(x,y); return; }
         if (state==Hurt) { drawHurt(x,y,p.facing); return; }
         if (state==Shield) { drawField(x,y); braceShield(x,y,p.facing); return; }
-        if (blendTime>0) {
+        if (state==Block && guardWalkTime>=0) {
+            int frame=std::min(23,int(guardWalkTime*24/WalkCycle));
+            if (!art.guardStride.id) { art.body(Walk,frame,x,y,p.facing); return; }
+            float bob=1-std::cos(guardWalkTime*4*PI/WalkCycle);
+            float lift=smooth(guard);
+            Vector2 wrist{x+p.facing*(23-2*lift),y-19-5*lift-bob};
+            Vector2 elbow{x+p.facing*15,y-19-bob};
+            upperArm(art.casting.armor,{x+p.facing*10,y-25-bob},elbow,wrist,p.facing);
+            Art::frame(art.guardStride,frame,x,y,p.facing);
+            art.raised.joint(wrist,{222.5f,176.5f},5*lift,p.facing);
+        } else if (blendTime>0) {
             int sub=std::min(3,int((.10f-blendTime)*40));
             art.body(transition,stride*4+sub,x,y,p.facing);
         } else if (state==Fall || state==Land) {
