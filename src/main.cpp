@@ -264,8 +264,10 @@ void movePlayer(Player& p,float dt) {
     if(!p.blocking && p.dashTime<=0) p.stamina=std::min(100.f,p.stamina+16*dt);
 }
 
+void addImpact(Arena& a,size_t index,int damage);
 void updateEnemies(Arena& a,float dt,Character& hero) {
     Player& p=a.player;
+    const bool frozen=p.timeStop.remaining>0;
     auto hitPlayer=[&](int amount,GuardResult guard,Vector2 contact) {
         int before=p.hp;
         hurt(p,hero.incomingDamage(amount),guard==GuardResult::Standard);
@@ -274,6 +276,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
     for(size_t index=0;index<a.enemies.size();++index) {
         Enemy& e=a.enemies[index];
         if(e.hp<=0) {
+            if(frozen) continue;
             e.effect={};
             e.forcedMoveTime=0;
             e.deadTime+=dt;
@@ -283,7 +286,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             }
             continue;
         }
-        e.forcedMoveTime=std::max(0.f,e.forcedMoveTime-dt);
+        if(!frozen) e.forcedMoveTime=std::max(0.f,e.forcedMoveTime-dt);
         float enemyStep=dt;
         if(e.effect.remaining>0) {
             enemyStep-=std::min(dt,e.effect.remaining)*(1-e.effect.speed);
@@ -292,6 +295,11 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             while(dt>0 && e.effect.ticksLeft>0 &&
                   e.effect.remaining<=(e.effect.ticksLeft-1)*e.effect.tickInterval+.00001f) {
                 int loss=std::min(e.hp,e.effect.tickDamage);
+                if(frozen) {
+                    e.storedDamage=std::min(e.hp,e.storedDamage+loss);
+                    --e.effect.ticksLeft;
+                    continue;
+                }
                 e.hp-=loss;
                 int side=(--e.effect.ticksLeft%2)?1:-1;
                 a.impact.numbers.push_back({{e.x+side*10,Deck-42.f},{side*18.f,-76},loss,0});
@@ -302,6 +310,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             if(e.effect.remaining<=0) e.effect={};
             if(e.effect.speed==0) continue;
         }
+        if(frozen) continue;
         if(e.forcedMoveTime>0) { e.windup=0; continue; }
         e.cooldown=std::max(0.f,e.cooldown-enemyStep);
         if(!sees(e,p,PierLayer)) { e.windup=0; continue; }
@@ -327,6 +336,22 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
         } else if(!e.archer && std::abs(dx)>26) {
             e.x=bound(e.x+e.facing*std::min(40*enemyStep,std::abs(dx)-26),Left,Right);
         } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
+    }
+    if(frozen) {
+        p.timeStop.remaining-=dt;
+        if(p.timeStop.remaining<=.000001) {
+            p.timeStop={};
+            for(size_t i=0;i<a.enemies.size();i++) {
+                Enemy& e=a.enemies[i];
+                int loss=std::min(e.hp,e.storedDamage);
+                e.storedDamage=0;
+                if(loss>0) {
+                    e.hp-=loss;
+                    addImpact(a,i,loss);
+                }
+            }
+        }
+        return; // Even arrows overlapping the player cannot hit during the stop.
     }
     for(Arrow& arrow:a.arrows) {
         Vector2 from=arrow.pos;
@@ -366,17 +391,31 @@ void addImpact(Arena& a,size_t index,int damage) {
     fx.numbers.push_back({{e.x,Deck-44.f},{dir*roll(15,35),-105},damage,0});
 }
 // Compares enemy HP with the values from before the hero acted.
-bool detectHits(Arena& a,const std::vector<int>& before) {
+bool detectHits(Arena& a,const std::vector<Enemy>& before) {
     bool any=false;
     for(size_t i=0;i<a.enemies.size();i++) {
         Enemy& enemy=a.enemies[i];
-        int damage=before[i]-enemy.hp;
+        int damage=before[i].hp-enemy.hp;
         if(damage>0 && enemy.effect.bonusDamage>0) {
             float bonus=damage*enemy.effect.bonusDamage+enemy.effect.carry;
             int extra=int(std::round(bonus));
             enemy.effect.carry=bonus-extra;
             enemy.hp=std::max(0,enemy.hp-extra);
-            damage=before[i]-enemy.hp;
+            damage=before[i].hp-enemy.hp;
+        }
+        if(a.player.timeStop.remaining>0) {
+            // Heroes can also push, taunt or interrupt an enemy directly.
+            enemy.x=before[i].x;
+            enemy.facing=before[i].facing;
+            enemy.windup=before[i].windup;
+            enemy.cooldown=before[i].cooldown;
+            enemy.forcedMoveTime=before[i].forcedMoveTime;
+            if(damage>0) {
+                enemy.hp=before[i].hp;
+                enemy.storedDamage=std::min(enemy.hp,enemy.storedDamage+damage);
+                a.impact.reactions[i].age=0;
+            }
+            continue;
         }
         if(damage>0) { addImpact(a,i,damage); any=true; }
     }
@@ -387,7 +426,7 @@ void updateImpact(Arena& a,float dt) {
     for(size_t i=0;i<a.enemies.size();i++) {
         Reaction& r=fx.reactions[i];
         r.age+=dt;
-        if(a.enemies[i].effect.speed==0 || a.enemies[i].forcedMoveTime>0) r.push=0;
+        if(a.enemies[i].effect.speed==0 || a.enemies[i].forcedMoveTime>0 || a.player.timeStop.remaining>0) r.push=0;
         a.enemies[i].x=bound(a.enemies[i].x+r.push*dt,Left,Right);
         r.push*=std::exp(-KnockDrag*dt);
     }
@@ -590,6 +629,8 @@ struct SkeletonArt {
 
 void render(const Arena& a,const Character& hero,const SkeletonArt& art,float time) {
     scenery(time); pier();
+    const TimeStop& stop=a.player.timeStop;
+    if(stop.background) stop.background(float(stop.remaining));
     for(size_t i=0;i<a.enemies.size();i++) {
         const Enemy& e=a.enemies[i];
         float age=a.impact.reactions[i].age;
@@ -597,13 +638,16 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
         DrawEllipse(int(e.x),Deck-1,12,2,ink(0x735957));
         const Texture2D& frame=art.frames[e.archer][e.windup>0];
         // Squashed by the blow, then wobbles back to shape around its feet
-        float squash=age<0.6f?0.38f*std::exp(-8*age)*std::cos(32*age):0;
+        float squash=age<0.6f && stop.remaining<=0?0.38f*std::exp(-8*age)*std::cos(32*age):0;
         float sx=1-squash, sy=1+squash*0.7f;
         Rectangle source{0,0,e.facing<0?256.f:-256.f,256}, dest{std::round(e.x)-32*sx,Deck-48*sy,64*sx,64*sy};
         float alpha=e.hp>0?1:1-age/CorpseTime;
         DrawTexturePro(frame,source,dest,{0,0},0,Fade(WHITE,alpha));
         if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
         if(e.hp>0 && e.effect.draw) e.effect.draw(e.x,e.effect.remaining);
+        if(e.hp>0 && stop.spirit)
+            stop.spirit(float(stop.remaining),frame,art.white[e.archer][e.windup>0],source,dest,
+                        e.storedDamage,e.x-stop.casterX);
         if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }
     const Player& p=a.player;
@@ -673,8 +717,7 @@ int main(int argc,char** argv) {
         fx.stop=std::max(0.f,fx.stop-dt);
         time=std::fmod(time+step,3600.f);
         if(arena.player.hp>0){
-            std::vector<int> before;
-            for(const Enemy& e:arena.enemies) before.push_back(e.hp);
+            const auto before=arena.enemies;
             // A perfect block slows only the player who made it
             float playerStep=step*(1-(1-PerfectSlow)*perfectAmount(arena.player));
             arena.player.perfectTime=std::max(0.f,arena.player.perfectTime-step);

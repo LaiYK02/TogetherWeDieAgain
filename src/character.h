@@ -12,8 +12,17 @@ struct Cooldown {
     bool ready() const { return left <= 0; }
 };
 
+// World clock and stateless drawing hooks survive training hero switches.
+struct TimeStop {
+    double remaining=0;
+    void (*background)(float)=nullptr;
+    void (*spirit)(float,Texture2D,Texture2D,Rectangle,Rectangle,int,float)=nullptr;
+    float casterX=0; // Fixed at release, even if the player crosses a frozen enemy.
+};
+
 // Logical pixels on the single training platform. The position is the orb centre.
 struct Player {
+    TimeStop timeStop{};
     Vector2 position{70, 242};
     float verticalSpeed = 0, dashTime = 0, guardTime = 0, invulnerable = 0;
     int facing = 1, hp = 100;
@@ -56,6 +65,7 @@ struct Enemy {
     bool boss=false;
     EnemyEffect effect{};
     float forcedMoveTime=0; // A displacement skill temporarily controls movement and interrupts windup.
+    int storedDamage=0;
 };
 
 // A hero can intercept a live attack before its ordinary body-hit check.

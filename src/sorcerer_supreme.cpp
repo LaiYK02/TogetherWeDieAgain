@@ -238,6 +238,105 @@ void drawBinding(float x,float remaining) {
     }
 }
 
+constexpr float StopDuration=7, EyeCooldown=45, EyeOpen=.55f, EyeCast=.91f;
+constexpr int EyeDamage=60;
+constexpr Color Jade{18,248,132,255}, Mint{176,255,204,255}, Pine{2,39,37,255};
+
+void timeEye(Vector2 c,float size,float alpha) {
+    for(int side:{-1,1}) {
+        Vector2 last{c.x-size,c.y};
+        for(int i=1;i<=20;i++) {
+            float u=i/20.f;
+            Vector2 tip{c.x+size*(2*u-1),c.y+side*size*.5f*std::sin(u*PI)};
+            DrawLineEx(last,tip,size*.14f,Fade(Pine,alpha));
+            DrawLineEx(last,tip,size*.065f,Fade(SealGold,alpha));
+            last=tip;
+        }
+    }
+    DrawCircleV(c,size*.43f,Fade(Jade,alpha));
+    DrawRing(c,size*.30f,size*.38f,0,360,24,Fade(Mint,alpha));
+    DrawPoly(c,4,size*.24f,0,Fade(Pine,alpha));
+    DrawCircleV(c,size*.10f,Fade(WHITE,alpha));
+}
+
+void drawStoppedWorld(float remaining) {
+    float age=StopDuration-remaining;
+    float fade=ease(age/.25f)*ease(remaining/.38f);
+    DrawRectangle(0,0,640,360,Fade(Pine,.59f*fade));
+    Vector2 c{320,88};
+    float r=69+10*(1-fade);
+    DrawCircleV(c,r,Fade(Pine,.38f*fade));
+    DrawRing(c,r-1,r,0,360,100,Fade(Jade,fade*.70f));
+    DrawRing(c,r-17,r-16,0,360,100,Fade(Jade,fade*.46f));
+    // The outer ring drains clockwise. The hands rewind independently.
+    DrawRing(c,r+3,r+6,-90,-90+360*remaining/StopDuration,100,Fade(Jade,fade*.85f));
+    const char* hours[]={"XII","I","II","III","IV","V","VI","VII","VIII","IX","X","XI"};
+    for(int i=0;i<60;i++) {
+        float a=i*PI/30-PI/2;
+        DrawLineEx(radial(c,r-2,a),radial(c,r-(i%5?5:8),a),1,Fade(Mint,fade*.74f));
+        if(i%5==0) {
+            Vector2 p=radial(c,r-12,a);
+            const char* s=hours[i/5];
+            DrawText(s,int(p.x)-MeasureText(s,10)/2,int(p.y)-5,10,Fade(Mint,fade));
+        }
+    }
+    for(int i=0;i<2;i++) {
+        float a=-PI/2-age*(i?2*PI:2*PI/StopDuration);
+        DrawLineEx(c,radial(c,i?49:36,a),i?1:2,Fade(Jade,fade*.76f));
+    }
+    timeEye(c,24,fade);
+    const char* seconds=TextFormat("%d",int(std::ceil(remaining)));
+    DrawText(seconds,int(c.x)-MeasureText(seconds,20)/2,int(c.y)+17,20,Fade(Mint,fade));
+    for(int i=0;i<48;i++) {
+        Vector2 q=radial(c,97+(i*43)%230,i*2.4f-age*.07f);
+        DrawLineEx(q,{q.x,q.y-2-i%5},1,Fade(Jade,fade*.48f));
+    }
+}
+
+void drawSpirit(float remaining,Texture2D body,Texture2D mask,Rectangle source,Rectangle dest,
+                int stored,float fromCaster) {
+    float age=StopDuration-remaining;
+    float lift=ease(age/.48f)*ease(remaining/.64f);
+    float drift=std::sin(age*2.8f+dest.x*.06f);
+    Vector2 chest{dest.x+32,dest.y+30};
+    float direction=(fromCaster>0)-(fromCaster<0);
+    float room=direction>0?WorldWidth-SideMargin-chest.x:chest.x-SideMargin;
+    float dx=direction*std::min(28+2.4f*drift,std::max(0.f,room))*lift;
+    float dy=-(42.4f+2.4f*std::cos(age*3))*lift;
+    Vector2 soul{chest.x+dx,chest.y+dy};
+    DrawTexturePro(mask,source,dest,{0,0},0,Fade(Pine,.48f*lift));
+    for(int i=0;i<14;i++) {
+        float u=std::fmod(age*.79f+i*.618f,1.f);
+        if(remaining<.64f) u=1-u;
+        Vector2 point{chest.x+dx*u+std::sin(5*u+i*3.7f)*7*lift,chest.y+dy*u};
+        DrawLineEx(point,{point.x,point.y+2+i%4},1,Fade(Jade,lift*std::sin(u*PI)));
+    }
+    // Use this enemy's live pose and facing, including a partially drawn bow.
+    for(int i=1;i<=3;i++) {
+        Rectangle trail=dest;
+        trail.x+=dx*i/4; trail.y+=dy*i/4;
+        DrawTexturePro(mask,source,trail,{0,0},0,Fade(Jade,.06f*i*lift));
+    }
+    dest.x+=dx; dest.y+=dy;
+    for(int side:{-1,1}) {
+        Rectangle edge=dest;
+        edge.x+=side; edge.y-=1;
+        DrawTexturePro(mask,source,edge,{0,0},0,Fade(Jade,.7f*lift));
+    }
+    DrawTexturePro(body,source,dest,{0,0},0,Fade(Mint,lift));
+    DrawTexturePro(mask,source,dest,{0,0},0,Fade(Jade,.32f*lift));
+    if(stored>0 && lift>.5f) {
+        const char* s=TextFormat("%d",stored);
+        int x=int(soul.x)-MeasureText(s,10)/2,y=int(soul.y)-30;
+        DrawText(s,x+1,y+1,10,Pine);
+        DrawText(s,x,y,10,Mint);
+    }
+    if(remaining<.64f) {
+        float radius=24*lift+3;
+        DrawRing(chest,radius-1,radius,0,360,36,Fade(Mint,1-lift));
+    }
+}
+
 void healingCross(Vector2 pos,float r,float opacity) {
     Color light=Fade(HealHighlight,opacity);
     DrawCircleV(pos,r*1.45f,Fade(HealGreen,opacity*.65f));
@@ -549,6 +648,42 @@ class SorcererSupreme final : public Character {
         if (from.y>FlightBottom) p.position.y=std::max(FlightBottom,from.y-step);
         else p.position.y=std::max(FlightTop,std::min(FlightBottom,from.y+dy*step));
         if (dt>0) gliding=p.position.x!=from.x;
+    }
+
+    float eyeAge=-1;
+    void advanceEye(Player& p,std::vector<Enemy>& enemies,float dt) {
+        float previous=eyeAge;
+        eyeAge+=dt;
+        if(previous<EyeOpen && eyeAge>=EyeOpen) {
+            p.timeStop={StopDuration,drawStoppedWorld,drawSpirit,p.position.x};
+            p.skills[Ultimate].start(EyeCooldown);
+            for(Enemy& e:enemies) if(e.hp>0) damage(e,EyeDamage);
+        }
+        if(eyeAge>=EyeCast) eyeAge=-1;
+    }
+
+    void drawEyeCast(const Player& p,Rectangle sprite) const {
+        int row=flying?2:(p.position.y<GroundY?1:0);
+        int pose=std::min(11,int(eyeAge*12/EyeCast));
+        healArt.draw(pose,p.facing,sprite,row);
+        Vector2 stone{p.position.x+p.facing*6,p.position.y-3};
+        float charge=ease(eyeAge/EyeOpen), fade=ease((EyeCast-eyeAge)/.27f);
+        float r=9+charge*19;
+        DrawCircleV(stone,r,Fade(Pine,.20f*fade));
+        DrawRing(stone,r-1,r,0,360,48,Fade(Jade,fade));
+        for(int i=0;i<24;i++) {
+            float a=i*PI/12-eyeAge*5;
+            DrawLineEx(radial(stone,r-2,a),radial(stone,r-(i%3?4:7),a),1,Fade(Mint,fade));
+            Vector2 mote=radial(stone,r+(1-charge)*(12+i%7),-a);
+            DrawCircleV(mote,1,Fade(Jade,fade));
+        }
+        timeEye(stone,5+11*charge,fade);
+        if(eyeAge>=EyeOpen) {
+            float u=(eyeAge-EyeOpen)/(EyeCast-EyeOpen);
+            float wave=30+680*u;
+            DrawRing(stone,wave-10,wave,0,360,128,Fade(Jade,.36f*(1-u)));
+            DrawRing(stone,wave-2,wave,0,360,128,Fade(Mint,1-u));
+        }
     }
 
     float bindAge=-1, bindMiss=0;
@@ -978,7 +1113,7 @@ public:
         p.verticalSpeed=0;
         p.shadow=1-ease((p.deadTime-ashStart()-(airDeath?0.f:.34f))/ashDuration());
         flying=gliding=false;
-        bindAge=healCast=pulseAge=-1;
+        eyeAge=bindAge=healCast=pulseAge=-1;
         advanceClosing(dt);
     }
 
@@ -990,7 +1125,7 @@ public:
         recordDamage(p,dt,hit);
         if (hit) {
             // Hurt: cancel the cast, but the combo can go on after the stagger.
-            bindAge=healCast=-1;
+            eyeAge=bindAge=healCast=-1;
             if (stage >= 0) comboTime = ComboWindow;
             stage = -1;
             buffered = 0;
@@ -1013,14 +1148,16 @@ public:
             p.skills[SkillQ].readyAge=0; // Flash the slot on each toggle, without a cooldown.
         }
         const bool guarding=defense!=Defense::Idle;
-        if (guarding || blink.active() || p.dodging() || p.staggered()) bindAge=healCast=-1;
-        else if (stage<0 && healCast<0 && bindAge<0) {
-            if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready()) healCast=0;
+        if (guarding || blink.active() || p.dodging() || p.staggered()) eyeAge=bindAge=healCast=-1;
+        else if (stage<0 && healCast<0 && bindAge<0 && eyeAge<0) {
+            if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && p.timeStop.remaining<=0) eyeAge=0;
+            else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready()) healCast=0;
             else if (IsKeyPressed(KEY_R) && p.skills[SkillR].ready()) beginBinding(p,enemies);
         }
-        const bool clicked = p.attackPressed && !guarding && healCast<0 && bindAge<0;
+        const bool skillCast=healCast>=0 || bindAge>=0 || eyeAge>=0;
+        const bool clicked = p.attackPressed && !guarding && !skillCast;
         const bool continuingDodge = p.dodging() && (lastMotion.dodging || !IsKeyPressed(KEY_LEFT_SHIFT));
-        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked || healCast>=0 || bindAge>=0);
+        const bool casting = !guarding && !blink.active() && !p.blocking && !continuingDodge && (stage>=0 || clicked || skillCast);
         if (casting) holdCastPosition(p,dt);
         advanceClosing(dt);
         if (!casting && p.dashTime>DashHold && IsKeyPressed(KEY_LEFT_SHIFT)) {
@@ -1030,6 +1167,7 @@ public:
         bool blinking=blink.active();
         if (blinking) advanceBlink(p,dt);
         else if (flying && defense!=Defense::Return) updateFlight(p,dt);
+        if (eyeAge>=0) advanceEye(p,enemies,dt);
         if (bindAge>=0) advanceBinding(p,enemies,dt);
         if (healCast>=0) {
             float previous=healCast;
@@ -1113,6 +1251,7 @@ public:
         else if (defense!=Defense::Idle && p.hp>0) drawDefense(p,sprite);
         else if (hurtAge<HurtDuration && p.staggered())
             drawReaction(std::min(7,int(hurtAge*8/HurtDuration)),flying?2:(p.position.y<GroundY?1:0),p.facing,sprite);
+        else if (eyeAge>=0) drawEyeCast(p,sprite);
         else if (bindAge>=0) drawBindCast(p,sprite);
         else if (healCast>=0) {
             int row=flying?2:(p.position.y<DeckY-GroundOffset?1:0);
