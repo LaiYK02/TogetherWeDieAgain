@@ -15,8 +15,9 @@
 *      c. Write a class from Character with update() and draw(), inside namespace { }.
 *         Shortest example: sorcerer_supreme.cpp. With sprites and combo: enjin.cpp.
 *      d. Register it at the bottom:  RegisterCharacter<MyHero> registration("my_hero");
-*      e. In main.cpp, put the same id in a nullptr slot of heroSlots[] (keys 1-4).
-*         1 = sorcerer_supreme, 2 = enjin, 3 = elf_archer, 4 = wargreymon
+*      e. In main.cpp, put the same id in a nullptr slot of heroSlots[] (keys 1-4),
+*         and add a card for it in cards[] of hero_select.cpp (the select screen, raygui).
+*         1 = enjin, 2 = sorcerer_supreme, 3 = elf_archer, 4 = wargreymon
 *
 *   3. RULES FOR YOUR HERO FILE
 *      - Use the dt given to update() for all timers and movement, NOT GetFrameTime().
@@ -56,6 +57,7 @@
 ********************************************************************************************/
 
 #include "character.h"
+#include "hero_select.h"
 #include "rlgl.h"
 #include <cmath>
 #include <cstring>
@@ -197,8 +199,8 @@ bool sees(const Enemy& e,const Player& p,int layer) {
     return e.platform==layer && std::abs(e.x-p.position.x)<=(e.archer?BowSight:SwordSight)
         && std::abs(p.position.y-RestY)<=50;
 }
-// Keys 1-4 pick these heroes. To add one, put its RegisterCharacter id in a free slot.
-const char* const heroSlots[]={"sorcerer_supreme","enjin","elf_archer","wargreymon"};
+// Keys 1-4 pick these heroes. Same order as the cards on the hero select screen (hero_select.cpp).
+const char* const heroSlots[]={"enjin","sorcerer_supreme","elf_archer","wargreymon"};
 CharacterFactory findHero(const char* id) {
     if(id) for(const auto& entry:characters())
         if(std::strcmp(id,entry.id)==0) return entry.create;
@@ -674,9 +676,9 @@ void overlay(const Arena& a,const Character& hero) {
 } // namespace
 
 int main(int argc,char** argv) {
-    const char* chosen=argc==3 && std::strcmp(argv[1],"--hero")==0?argv[2]:"sorcerer_supreme";
-    CharacterFactory factory=findHero(chosen);
-    if(!factory) { TraceLog(LOG_ERROR,"Unknown hero: %s",chosen); return 1; }
+    // --hero <id> starts straight away with that hero; without it the hero select screen opens
+    const char* chosen=argc==3 && std::strcmp(argv[1],"--hero")==0?argv[2]:nullptr;
+    if(chosen && !findHero(chosen)) { TraceLog(LOG_ERROR,"Unknown hero: %s",chosen); return 1; }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(W*RenderScale,H*RenderScale,"Together We Die Again | Saltwind Pier");
 #ifdef _WIN32
@@ -686,6 +688,9 @@ int main(int argc,char** argv) {
     // A 1080p screen has no room for a title bar around 1920x1080: go borderless instead.
     int monitor=GetCurrentMonitor();
     if(GetMonitorWidth(monitor)<=W*RenderScale || GetMonitorHeight(monitor)<=H*RenderScale) ToggleBorderlessWindowed();
+    if(!chosen) chosen=selectHero(heroSlots[0]);   // Hero select screen (hero_select.cpp)
+    if(!chosen) { CloseWindow(); return 0; }        // Closed the window on the select screen
+    CharacterFactory factory=findHero(chosen);
     SkeletonArt art;
     if(!art.load()){art.unload(); CloseWindow(); return 1;}
     RenderTexture2D canvas=LoadRenderTexture(W*RenderScale,H*RenderScale);
