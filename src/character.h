@@ -12,6 +12,18 @@ struct Cooldown {
     bool ready() const { return left <= 0; }
 };
 
+struct MovementSettings {
+    float runSpeed = 110;
+    float dashSpeed = 320;
+    float dashCost = 22;
+    float dashDuration = 0.14f;
+    float heldDashDuration = 0; // Optional total duration when Shift stays held.
+    bool dashHasCooldown = true;
+    float jumpTimeScale = 1;
+    float jumpBufferTime = 0;
+    int idleDashFacing = 0;    // Optional facing override when no direction is held.
+};
+
 // World clock and stateless drawing hooks survive training hero switches.
 struct TimeStop {
     double remaining=0;
@@ -35,6 +47,8 @@ struct Player {
     int hurtHits = 0;       // Goes up by 1 for every hit that hurts, so heroes can animate it
     bool attackPressed = false; // LMB pressed this frame, or during a stagger that has just ended
     bool attackQueued = false;  // LMB pressed during a stagger (main.cpp only)
+    bool dashCanExtend = false; // The original Shift press is still held during a short dash.
+    float jumpBuffer = 0;      // Time left to use a jump press on landing
     float deadTime = 0;     // Time since this player died
     float shadow = 1;       // How visible the shadow on the ground is, 0..1
     Cooldown dash;          // Shift: main.cpp starts it with its short dash and takes no new Shift
@@ -83,6 +97,7 @@ enum class GuardResult { Standard, PassThrough, Intercepted };
 struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
+    virtual MovementSettings movementSettings() const { return {}; }
     virtual GuardResult intercept(Player&, const IncomingAttack&, const Enemy&) { return GuardResult::Standard; }
     virtual int incomingDamage(int amount) const { return amount; }
     virtual bool useParryCamera() const { return true; }

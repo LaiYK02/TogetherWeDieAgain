@@ -236,7 +236,7 @@ void fall(Player& p,float dt,float gravity=510) {
     p.position.y=bound(p.position.y+p.verticalSpeed*dt,12,RestY);
     if(p.position.y>=RestY) p.verticalSpeed=0;
 }
-void movePlayer(Player& p,float dt) {
+void movePlayer(Player& p,float dt,const MovementSettings& movement) {
     int direction=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
     bool wasDashing=p.dashTime>0;
     p.staggerTime=std::max(0.f,p.staggerTime-dt);
@@ -247,8 +247,24 @@ void movePlayer(Player& p,float dt) {
         p.parryTime=ParryWindow; p.stamina-=ParryCost;
     }
     p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=GuardHoldTime && p.stamina>=10;
-    if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=22 && p.dash.ready()) {
-        p.stamina-=22; p.dashTime=0.14f; p.dash.start(0.14f);
+    if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=movement.dashCost && (!movement.dashHasCooldown || p.dash.ready())) {
+        p.stamina-=movement.dashCost;
+        p.dashTime=movement.dashDuration;
+        if(movement.dashHasCooldown) p.dash.start(movement.dashDuration);
+        else if(direction) p.facing=direction;
+        p.dashCanExtend=movement.heldDashDuration>movement.dashDuration;
+        if(!direction && movement.idleDashFacing) p.facing=movement.idleDashFacing;
+    }
+    if(p.dashCanExtend) {
+        p.dashCanExtend=p.dodging() && IsKeyDown(KEY_LEFT_SHIFT);
+        if(p.dashCanExtend && p.dashTime<=dt) {
+            p.dashTime+=movement.heldDashDuration-movement.dashDuration;
+            if(movement.dashHasCooldown) {
+                p.dash.total=movement.heldDashDuration;
+                p.dash.left=p.dashTime;
+            }
+            p.dashCanExtend=false;
+        }
     }
     if(p.blocking || p.parryTime>0 || p.dashTime>0) { p.staggerTime=0; p.attackQueued=false; }
     // A click during the stagger is remembered until it ends
@@ -256,11 +272,26 @@ void movePlayer(Player& p,float dt) {
     p.attackQueued=p.staggered() && p.attackPressed;
     if(p.staggered()) { direction=0; p.attackPressed=false; }
     if(!wasDashing && direction) p.facing=direction;
-    if(!p.staggered() && (IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W)) && p.position.y>=RestY)
-        p.verticalSpeed=-222;
-    fall(p,dt,IsKeyDown(KEY_S)?1000:510);
-    float speed=p.dashTime>0?320*p.facing:direction*(p.blocking?55:110);
-    p.position.x=bound(p.position.x+speed*dt,Left,Right);
+    const bool jumpPressed=!p.staggered() && (IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W));
+    p.jumpBuffer=p.staggered()?0.f:std::max(0.f,p.jumpBuffer-dt);
+    if(jumpPressed) p.jumpBuffer=movement.jumpBufferTime;
+    if(dt>0 || movement.jumpBufferTime<=0) {
+        const bool grounded=p.position.y>=RestY;
+        const float jumpSpeed=-222*movement.jumpTimeScale;
+        const float gravity=(IsKeyDown(KEY_S)?1000.f:510.f)*movement.jumpTimeScale*movement.jumpTimeScale;
+        if(grounded && (jumpPressed || p.jumpBuffer>0)) {
+            p.verticalSpeed=jumpSpeed;
+            p.jumpBuffer=0;
+        }
+        fall(p,dt,gravity);
+        if(!grounded && p.position.y>=RestY && p.jumpBuffer>0) {
+            p.verticalSpeed=jumpSpeed;
+            p.jumpBuffer=0;
+        }
+    }
+    float speed=p.dashTime>0?movement.dashSpeed*p.facing:direction*(p.blocking?55:movement.runSpeed);
+    const float moveTime=p.dodging() && movement.heldDashDuration>0 ? std::min(dt,p.dashTime) : dt;
+    p.position.x=bound(p.position.x+speed*moveTime,Left,Right);
     p.dashTime=std::max(0.f,p.dashTime-dt);
     p.invulnerable=std::max(0.f,p.invulnerable-dt);
     if(!p.blocking && p.dashTime<=0) p.stamina=std::min(100.f,p.stamina+16*dt);
@@ -586,13 +617,13 @@ void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float
     DrawRectangle(cx-width/2,ky,width,9,edge); DrawRectangle(cx-width/2+1,ky+1,width-2,7,fill);
     pixelText(key,cx,ky+2,1,rim);
 }
-void skillBar(const Player& p) {
+void skillBar(const Player& p,float dashCost) {
     struct Slot { const char* key; int x, r; int skill; };     // skill -1 = the shared dash
     const Slot slots[]={{"SHIFT",-62,11,-1},{"Q",-34,11,SkillQ},{"F",0,16,Ultimate},{"E",34,11,SkillE},{"R",62,11,SkillR}};
     for(const Slot& s:slots) {
         int cy=322-(s.r-11);
         const Cooldown& c=s.skill<0?p.dash:p.skills[s.skill];
-        if(s.skill<0 && c.ready() && p.stamina<22) skillSlot(W/2+s.x,cy,s.r,s.key,1,99,-1);  // Dark until there is stamina to dash
+        if(s.skill<0 && c.ready() && p.stamina<dashCost) skillSlot(W/2+s.x,cy,s.r,s.key,1,99,-1);  // Dark until there is stamina to dash
         else skillSlot(W/2+s.x,cy,s.r,s.key,c.total>0?c.left/c.total:0,c.left,c.readyAge);
     }
 }
@@ -665,7 +696,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
 void overlay(const Arena& a,const Character& hero) {
     const Player& p=a.player;
     hud(p,hero.showControlHints());
-    skillBar(p);
+    skillBar(p,hero.movementSettings().dashCost);
     if(!p.hp){
         const char* message="You fell";
         box(225,50,190,45,0x243444);    // High enough not to cover the death close-up
@@ -711,6 +742,8 @@ int main(int argc,char** argv) {
             if(!next || next==factory) continue;    // Empty slot or already playing this hero
             factory=next;
             arena.player.dashTime=0;                // A dash does not carry over to the new hero
+            arena.player.dashCanExtend=false;
+            arena.player.jumpBuffer=0;
             for(Cooldown& c:arena.player.skills) c=Cooldown{};  // Nor do the old hero's cooldowns
             arena.player.dash=Cooldown{};
             hero.reset(factory());
@@ -726,7 +759,7 @@ int main(int argc,char** argv) {
             // A perfect block slows only the player who made it
             float playerStep=step*(1-(1-PerfectSlow)*perfectAmount(arena.player));
             arena.player.perfectTime=std::max(0.f,arena.player.perfectTime-step);
-            movePlayer(arena.player,playerStep);
+            movePlayer(arena.player,playerStep,hero->movementSettings());
             hero->update(arena.player,arena.enemies,playerStep);
             tickSkills(arena.player,playerStep,dt);
             if(detectHits(arena,before)) step=0;
