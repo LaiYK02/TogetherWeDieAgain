@@ -20,6 +20,28 @@ constexpr float TimeEpsilon = .00001f;
 constexpr float GuardRaise = .12f, GuardRelease = .11f, GuardHit = .38f;
 constexpr float GuardWalkStep = 6*SpriteScale; // Ground distance covered by one cell.
 
+// F: timings in seconds. The fourth cell holds full draw, the fifth releases it.
+constexpr float SkyRelease = .72f, SkyRecovery = 1.04f;
+constexpr float WindDuration = 30, WindRun = 1.4f, WindAttack = 1.5f;
+constexpr float WindDamage = 1.5f, WindSpeed = 1.6f;
+constexpr int WindHeal = 3, WindTickDamage = 6; // Once per second
+
+int skyFrame(float age) {
+    constexpr float cuts[] = {.09f, .21f, .39f, SkyRelease, .82f, .91f, .98f};
+    int frame = 0;
+    while (frame < FrameCount-1 && age >= cuts[frame]) ++frame;
+    return frame;
+}
+
+int closestEnemy(const std::vector<Enemy>& enemies, float x) {
+    int best = -1;
+    for (int i = 0; i < int(enemies.size()); ++i) {
+        if (enemies[i].hp <= 0) continue;
+        if (best < 0 || std::abs(enemies[i].x-x) < std::abs(enemies[best].x-x)) best = i;
+    }
+    return best;
+}
+
 // The shared timer is in world seconds. Hero dt is slowed during a perfect block.
 int perfectFrame(float remaining) {
     constexpr float cuts[] = {.56f, .50f, .40f, .30f, .20f, .12f, .06f};
@@ -80,6 +102,7 @@ struct Arrow {
     int damage;
     float gravity, age = 0;
     bool wind, spent = false;
+    int target = -1;
 };
 
 // Narrow the part of the arrow's swept segment that lies inside one axis of the hitbox.
@@ -99,7 +122,17 @@ class ElfArcher final : public Character {
     SpriteSheet block{"block.png"}, blockWalk{"block_walk.png"}, blockHit{"block_hit.png"};
     SpriteSheet perfectBlock{"perfect_block.png"};
     SpriteSheet flight{"arrow_flight.png"}, windFlight{"arrow_flight_wind.png"};
+    SpriteSheet sky{"ultimate.png"}, skyArrow{"ultimate_arrow.png"};
+    SpriteSheet aura{"ultimate_aura.png"}, bind{"ultimate_bind.png"};
     std::vector<Arrow> arrows;
+
+    float skyAge = -1;
+    int skyFacing = 1;
+    Vector2 skyOrigin{};
+    float windLeft = 0;
+    int pulsesLeft = 0;
+    struct WindTarget { float x = 0; int scheduled = 0; bool alive = false; };
+    std::vector<WindTarget> boundEnemies;
 
     int stage = -1, attackFacing = 1, retreatFacing = 1;
     float attackTime = 0, comboTime = 0;
@@ -113,27 +146,51 @@ class ElfArcher final : public Character {
     float guardAge = 0, guardExit = 0, hitTime = 0, walkDistance = 0, lastX = 0;
     bool walkingGuard = false;
 
-    void beginAttack(int next, const Player& p) {
+    void beginAttack(int next, const Player& p, const std::vector<Enemy>& enemies) {
         stage = next;
         attackTime = comboTime = 0;
         attackFacing = p.facing;
+        if (windLeft > 0) {
+            const int target = closestEnemy(enemies, p.position.x);
+            if (target >= 0) attackFacing = enemies[target].x < p.position.x ? -1 : 1;
+        }
         queued = false;
     }
 
-    void releaseArrow(const Player& p, const Release& release, int damage, int facing,
+    void releaseArrow(const Player& p, const std::vector<Enemy>& enemies,
+                      const Release& release, int damage, int facing,
                       bool fromAir, bool wind = false) {
+        const bool boosted = windLeft > 0;
+        const int target = boosted ? closestEnemy(enemies, p.position.x) : -1;
+        if (target >= 0) facing = enemies[target].x < p.position.x ? -1 : 1;
+        const float speed = ArrowSpeed*(boosted ? WindSpeed : 1);
         const float angle = fromAir ? AirShotAngle*DEG2RAD : 0.f;
-        const Vector2 velocity{facing*ArrowSpeed*std::cos(angle), ArrowSpeed*std::sin(angle)};
+        const Vector2 velocity{facing*speed*std::cos(angle), speed*std::sin(angle)};
         const Vector2 tip{p.position.x + facing*(release.tipColumn - BodyFrame/2)*SpriteScale,
                           p.position.y + FootOffset + (release.tipRow - FootRow)*SpriteScale};
         // Include the arrow's segment from the archer to the bow tip on its first frame.
         const float timeToTip = (tip.x - p.position.x)/velocity.x;
         const Vector2 sweepFrom{p.position.x, tip.y - velocity.y*timeToTip};
-        arrows.push_back({tip, velocity, sweepFrom, damage, fromAir ? 0.f : GroundShotGravity, 0, wind});
+        if (boosted) damage = int(std::round(damage*WindDamage));
+        arrows.push_back({tip, velocity, sweepFrom, damage, fromAir || boosted ? 0.f : GroundShotGravity,
+                          0, wind || boosted, false, target});
     }
 
     void advanceArrows(std::vector<Enemy>& enemies, float dt) {
         for (Arrow& arrow : arrows) {
+            if (arrow.target >= 0) {
+                if (arrow.target >= int(enemies.size()) || enemies[arrow.target].hp <= 0)
+                    arrow.target = closestEnemy(enemies, arrow.tip.x);
+                if (arrow.target >= 0) {
+                    const float dx = enemies[arrow.target].x-arrow.tip.x;
+                    const float dy = DeckY-EnemyHeight/2-arrow.tip.y;
+                    const float distance = std::hypot(dx, dy);
+                    if (distance > TimeEpsilon) {
+                        const float scale = ArrowSpeed*WindSpeed/distance;
+                        arrow.velocity = {dx*scale, dy*scale};
+                    }
+                }
+            }
             Vector2 end{arrow.tip.x + arrow.velocity.x*dt,
                         arrow.tip.y + (arrow.velocity.y + arrow.gravity*dt/2)*dt};
             const bool hitsGround = end.y >= DeckY;
@@ -157,14 +214,99 @@ class ElfArcher final : public Character {
             arrow.tip = arrow.sweepFrom = end;
             arrow.velocity.y += arrow.gravity*dt;
             arrow.age += dt;
-            arrow.spent = nearest || hitsGround;
+            arrow.spent = nearest || hitsGround || end.x < -32 || end.x > WorldWidth+32 || end.y < -32;
         }
         arrows.erase(std::remove_if(arrows.begin(), arrows.end(), [](const Arrow& arrow) {
             return arrow.spent;
         }), arrows.end());
     }
 
-    void updateRetreat(Player& p, bool canAttack, float dt) {
+    bool updateSky(Player& p, bool canAct, float dt) {
+        if (!canAct || p.dodging() || airborne) {
+            skyAge = -1; // Interrupting the windup costs nothing. A released arrow stays released.
+            return false;
+        }
+        if (skyAge < 0) {
+            if (stage >= 0 || retreatAge >= 0 || !IsKeyPressed(KEY_F) || !p.skills[Ultimate].ready())
+                return false;
+            skyFacing = p.facing;
+            skyOrigin = p.position;
+            skyAge = 0;
+            comboTime = landTime = dashRecovery = guardAge = guardExit = hitTime = 0;
+            dashFrame = -1;
+            running = walkingGuard = queued = false;
+        } else {
+            const float before = skyAge;
+            skyAge += dt;
+            if (before < SkyRelease && skyAge >= SkyRelease) {
+                p.skills[Ultimate].start(WindDuration);
+                pulsesLeft = int(WindDuration);
+                boundEnemies.clear();
+            }
+            if (skyAge >= SkyRecovery) { skyAge = -1; return false; }
+        }
+        p.position.x = skyOrigin.x;
+        p.facing = skyFacing;
+        return true;
+    }
+
+    void updateWind(Player& p, std::vector<Enemy>& enemies) {
+        // The shared cooldown counts world seconds, even during a perfect parry.
+        windLeft = p.skills[Ultimate].left;
+        while (pulsesLeft > 0 && windLeft <= pulsesLeft-1+TimeEpsilon) {
+            p.hp = std::min(100, p.hp+WindHeal);
+            // A previous hero's binding may still occupy the shared effect slot.
+            // Apply only the unscheduled tick directly, preserving that binding.
+            for (size_t i = 0; i < std::min(boundEnemies.size(), enemies.size()); ++i) {
+                const WindTarget& target = boundEnemies[i];
+                if (target.alive && target.scheduled != pulsesLeft)
+                    enemies[i].hp = std::max(0, enemies[i].hp-WindTickDamage);
+            }
+            --pulsesLeft;
+        }
+        if (windLeft <= 0) return;
+        // Renew only this frame so switching heroes doesn't transfer invulnerability.
+        p.invulnerable = std::max(p.invulnerable, TimeEpsilon);
+        boundEnemies.resize(enemies.size());
+        for (size_t i = 0; i < enemies.size(); ++i) {
+            Enemy& enemy = enemies[i];
+            WindTarget& target = boundEnemies[i];
+            if (enemy.hp <= 0) { target = {}; continue; }
+            target.x = enemy.x;
+            target.alive = true;
+            // Schedule one pulse at a time. The arena handles numbers, time stop
+            // and kills without triggering a global hit stop for each wind tick.
+            // Two independent float clocks can cross a second on different frames.
+            if (enemy.effect.remaining <= 0 && target.scheduled != pulsesLeft && pulsesLeft > 0) {
+                EnemyEffect pulse;
+                pulse.remaining = windLeft-(pulsesLeft-1);
+                pulse.ticksLeft = 1;
+                pulse.tickInterval = 1;
+                pulse.tickDamage = WindTickDamage;
+                enemy.effect = pulse;
+                target.scheduled = pulsesLeft;
+            }
+        }
+    }
+
+    void drawWind(const Player& p, Rectangle body) const {
+        if (windLeft <= 0 || p.hp <= 0) return;
+        const float age = WindDuration-windLeft;
+        const int frame = int(age*14)%FrameCount;
+        for (const WindTarget& target : boundEnemies)
+            if (target.alive) bind.draw(frame, 1, {target.x-body.width/2, DeckY-FootRow*SpriteScale, body.width, body.height});
+        aura.draw(frame, 1, body);
+        // Fly independently from the release point, including if the archer moves.
+        if (age < .65f) {
+            constexpr float angle = 66, speed = 500;
+            const float x = skyOrigin.x + skyFacing*(16*SpriteScale+speed*age*std::cos(angle*DEG2RAD));
+            const float y = skyOrigin.y + FootOffset - 132*SpriteScale-speed*age*std::sin(angle*DEG2RAD);
+            skyArrow.draw(int(age*32)%FrameCount, 1, {x,y,36,18}, {35,9},
+                          skyFacing > 0 ? -angle : angle-180);
+        }
+    }
+
+    void updateRetreat(Player& p, const std::vector<Enemy>& enemies, bool canAttack, float dt) {
         if (!canAttack || p.dodging()) {
             retreatTime = 0;
             retreatAge = -1;
@@ -183,7 +325,7 @@ class ElfArcher final : public Character {
             retreatAge += dt;
             if (previous < releaseTime && retreatAge >= releaseTime) {
                 // A ground Q lifts the player before the release, but still fires horizontally.
-                releaseArrow(p, RetreatRelease, RetreatDamage, retreatFacing, retreatFromAir, true);
+                releaseArrow(p, enemies, RetreatRelease, RetreatDamage, retreatFacing, retreatFromAir, true);
             }
             if (retreatTime <= 0 && !airborne && landTime <= 0) retreatAge = -1;
         }
@@ -284,7 +426,7 @@ class ElfArcher final : public Character {
 public:
     MovementSettings movementSettings() const override {
         MovementSettings settings;
-        settings.runSpeed = 155;
+        settings.runSpeed = skyAge >= 0 ? 0 : 155*(windLeft > 0 ? WindRun : 1);
         settings.dashSpeed = 360*MovementTimeScale;
         settings.dashCost = 12;
         settings.dashDuration = DashDuration;
@@ -302,27 +444,33 @@ public:
         airborne = !grounded;
         const bool canAttack = !p.staggered() && !p.blocking
             && p.parryTime <= 0 && p.perfectTime <= 0;
+        const bool casting = updateSky(p, canAttack, dt);
+        updateWind(p, enemies);
+        if (casting) {
+            if (dt > 0) advanceArrows(enemies, dt);
+            return;
+        }
         updateDash(p, dt);
-        updateRetreat(p, canAttack, dt);
+        updateRetreat(p, enemies, canAttack, dt);
         if (!canAttack) {
             stage = -1;
             comboTime = 0;
             queued = false;
         } else if (stage < 0) {
             comboTime = std::max(0.f, comboTime - dt);
-            if (p.attackPressed) beginAttack(comboTime > 0 ? 1 : 0, p);
+            if (p.attackPressed) beginAttack(comboTime > 0 ? 1 : 0, p, enemies);
         } else {
             queued = queued || p.attackPressed;
             const Attack& attack = attacks[stage];
             const float previous = attackTime;
-            attackTime += dt;
+            attackTime += dt*(windLeft > 0 ? WindAttack : 1);
             for (const Release& release : attack.releases) {
                 const float releaseTime = release.frame*attack.frameTime;
                 if (previous < releaseTime && attackTime >= releaseTime)
-                    releaseArrow(p, release, attack.damagePerArrow, attackFacing, airborne);
+                    releaseArrow(p, enemies, release, attack.damagePerArrow, attackFacing, airborne);
             }
             if (attackTime >= FrameCount*attack.frameTime) {
-                if (queued) beginAttack(1 - stage, p);
+                if (queued) beginAttack(1 - stage, p, enemies);
                 else {
                     comboTime = stage == 0 ? ComboWindow : 0;
                     stage = -1;
@@ -336,12 +484,17 @@ public:
             && (IsKeyDown(KEY_A) != IsKeyDown(KEY_D));
         if (moving || stage >= 0 || retreatAge >= 0 || guardAge > 0) dashRecovery = 0;
         const bool playingLanding = landTime > 0 && !p.dodging();
-        poseTime = moving == running && stage < 0 && grounded && !playingLanding ? poseTime + dt : 0;
+        const float poseStep = moving && windLeft > 0 ? dt*WindRun : dt;
+        poseTime = moving == running && stage < 0 && grounded && !playingLanding ? poseTime + poseStep : 0;
         running = moving;
         if (dt > 0) advanceArrows(enemies, dt);
     }
 
     void updateDead(Player& p, float) override {
+        skyAge = -1;
+        windLeft = 0;
+        pulsesLeft = 0;
+        boundEnemies.clear();
         stage = -1;
         running = false;
         airborne = false;
@@ -353,12 +506,22 @@ public:
         walkingGuard = false;
     }
 
+    void drawScreenEffects() const override {
+        if (windLeft <= 0) return;
+        constexpr Color mint{116, 255, 211, 255};
+        DrawRectangle(8,58,82,18,{24,47,61,245});
+        DrawText(TextFormat("WIND   %02ds", int(std::ceil(windLeft))), 14,60,10,mint);
+        DrawRectangle(14,72,int(70*windLeft/WindDuration),2,mint);
+    }
+
     void draw(const Player& p) const override {
         const float size = BodyFrame*SpriteScale;
         const Rectangle body{std::round((p.position.x - size/2)*3)/3,
                              std::round((p.position.y + FootOffset - FootRow*SpriteScale)*3)/3,
                              size, size};
-        if (p.hp > 0 && (p.perfectTime > 0 || newBlock(p)
+        if (skyAge >= 0 && p.hp > 0) {
+            sky.draw(skyFrame(skyAge), skyFacing, body);
+        } else if (p.hp > 0 && (p.perfectTime > 0 || newBlock(p)
                          || hitTime > 0 || guardAge > 0 || guardExit > 0)) {
             drawGuard(p, body);
         } else if (dashFrame >= 0 && dashFrame <= 5) {
@@ -379,6 +542,7 @@ public:
             (running ? run : idle).draw(frame, p.facing, body);
         }
 
+        drawWind(p, body);
         for (const Arrow& arrow : arrows) {
             constexpr float width = 64*SpriteScale, height = 32*SpriteScale;
             const int facing = arrow.velocity.x > 0 ? 1 : -1;
