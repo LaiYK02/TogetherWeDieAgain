@@ -83,6 +83,7 @@ constexpr float FlurryReach = 200;
 // Every hit of the ultimate's combo also throws a sword wave that flies until it leaves the screen,
 // hurting each enemy it passes once, and leaves a trail of black and blue particles
 constexpr float WaveSpeed = 380, WaveHitWidth = 16;
+constexpr float WaveRange = 160, WaveFade = 40;     // Flies this far ahead, fading out over the last WaveFade
 // The wave is a crescent in 3D, tipped so one end comes toward the camera (bigger and brighter)
 constexpr float WaveRadius = 36, WaveBulge = 0.8f, WaveThickness = 11, WaveTip = 60, WaveDepth = 90;
 constexpr float ScreenLeft = -80, ScreenRight = 720;
@@ -104,6 +105,18 @@ constexpr float GiantHalfWidth = 130, GiantPoint = 130, GiantReach = 150, GiantF
 constexpr float GiantDistance = ScreenH + GiantBlade + GiantHilt + 60;    // Until the pommel leaves the screen
 constexpr int GiantDamage = 80;
 constexpr float RainOverAt = GiantStart + GiantFall + 1.6f;               // Everything has faded by then
+
+// Skill 2 (E): iaido dash. Hold E to crouch with a hand on the hilt; the longer it is held the
+// farther the dash (a line on the pier shows how far). Release: dash through everyone in the way
+// (cannot be hurt), and 0.3 s later the cuts left behind burst on each of them.
+constexpr float IaiMin = 80, IaiMax = 260, IaiFull = 1, IaiHoldMax = 1.6f;   // Distance; seconds to a full charge
+constexpr float IaiDashTime = 0.12f, IaiDelay = 0.3f, IaiSheathe = 0.15f, IaiCooldown = 6;
+constexpr int IaiDamage = 35;
+// Skill 3 (R): oni claw. Throws a chained claw that hooks up to three enemies on its way out,
+// then drags them all to Enjin, where they stand stunned for a moment.
+constexpr float ClawWind = 0.12f, ClawFly = 0.22f, ClawPull = 0.24f, ClawRange = 210, ClawStun = 0.5f;
+constexpr float ClawCooldown = 8, ClawMissCooldown = 4;
+constexpr int ClawMax = 3, ClawDamage = 20;
 constexpr HitWindow ultHitWindows[] = {
     {0, 3, 5, true, 60},
     {1, 1, 3, true, AttackReach}, {1, 5, 7, true, AttackReach},
@@ -125,6 +138,8 @@ enum JumpFrame { JumpTakeoff = 1, JumpRise, JumpApex, JumpFall, JumpLand };
 enum class State { Idle, Walk, Air, Land, Attack, Dash, Hurt, Dead,
                    UltStart,    // Casting skill 1: cannot be hurt
                    RainCast,    // Casting the ultimate (sword rain): cannot be hurt
+                   IaiCharge, IaiDash, IaiAfter,    // Skill 2: holding E, the dash, waiting for the cuts
+                   ClawThrow, ClawPull,             // Skill 3: the claw flies out, then drags them in
                    Guard,       // Sword raised, held on the last frame
                    GuardHit,    // Blocked a hit: swaps hands, then holds the new pose
                    Perfect,     // Perfect block: the sword bounces up
@@ -171,6 +186,7 @@ struct Skin {
 
 struct Wave { float x, y; int dir; float age; std::vector<bool> hit; float tip; };
 struct RainDrop { float x, spawn, speed; bool landed; float landAt; };
+struct Hooked { size_t enemy; float from, at; };     // Enemy dragged by the claw; where it was; enemy x now
 float noise(float a, float b, float c) { float h = std::sin(a*12.9898f + b*78.233f + c*37.719f)*43758.5453f; return h - std::floor(h); }
 struct Mote { Vector2 pos, vel; float age, life; Color color; float size; float z = 0; };   // z > 0: in front of Enjin
 
@@ -182,6 +198,13 @@ class Enjin final : public Character {
     int rainDir = 1;
     std::vector<RainDrop> drops;
     std::vector<int> rainOwed;          // Rain damage waiting for the next pulse, per enemy
+    Texture2D iai[2]{}, clawArt[2]{};   // [1]: with the burning sword
+    float iaiCharge = 0, iaiFrom = 0, iaiTo = 0, iaiBurst = -1;     // iaiBurst: time since the cuts burst
+    bool iaiDone = false;
+    std::vector<float> iaiMarks;        // x of every enemy cut by the dash
+    std::vector<size_t> iaiCut;
+    std::vector<Hooked> hooks;
+    float stunLeft = 0;                 // The dragged enemies are stunned this long
     int waveCount = 0;                  // Every other wave tips the other way
     std::vector<Wave> waves;
     std::vector<Mote> motes;            // The waves' particle trail
@@ -311,14 +334,14 @@ class Enjin final : public Character {
                     w.hit[i] = true;
                     strike(enemies[i], AttackDamage);
                 }
-            for (int k = 0; dt > 0 && k < 4; k++) {     // Particles shed from the back of the crescent
+            for (int k = 0; dt > 0 && k < 4 && w.age*WaveSpeed < WaveRange - WaveFade/2; k++) {     // Particles shed from the back of the crescent
                 float a = GetRandomValue(-110, 110)/100.f, speed = float(GetRandomValue(40, 130));
                 motes.push_back({{w.x + w.dir*(std::cos(a)*26 - 10), w.y + std::sin(a)*36},
                                  {-w.dir*speed, float(GetRandomValue(-25, 25))}, 0, GetRandomValue(30, 60)/100.f,
                                  trail[GetRandomValue(0, 3)], GetRandomValue(0, 2) ? 1.f : 2.f});
             }
         }
-        waves.erase(std::remove_if(waves.begin(), waves.end(), [](const Wave& w) { return w.x < ScreenLeft || w.x > ScreenRight; }), waves.end());
+        waves.erase(std::remove_if(waves.begin(), waves.end(), [](const Wave& w) { return w.age*WaveSpeed >= WaveRange || w.x < ScreenLeft || w.x > ScreenRight; }), waves.end());
         for (Mote& m : motes) {
             m.age += dt;
             m.pos.x += m.vel.x*dt; m.pos.y += m.vel.y*dt;
@@ -475,6 +498,193 @@ class Enjin final : public Character {
     }
     // The swords circling Enjin that pass behind him
     void drawRainBehind() const { if (raining) drawOrbit(false); }
+
+    // ---------- skills 2 (E, iaido dash) and 3 (R, oni claw) ----------
+    bool inSkill() const { return state == State::IaiCharge || state == State::IaiDash || state == State::IaiAfter
+                               || state == State::ClawThrow || state == State::ClawPull; }
+    float handX(const Player& p) const { return p.position.x + facing*15; }
+    float clawTip(const Player& p) const {
+        float k = stepProgress(stateTime, ClawWind, ClawWind + ClawFly);
+        return handX(p) + facing*k*ClawRange;
+    }
+    void skillStep(Player& p, std::vector<Enemy>& enemies) {
+        p.position.x = lastX;               // Skills stand still unless they move Enjin themselves
+        p.facing = facing;
+        switch (state) {
+            case State::IaiCharge: {
+                iaiCharge = std::min(1.f, stateTime/IaiFull);
+                if (!IsKeyDown(KEY_E) || stateTime >= IaiHoldMax) {
+                    float dist = IaiMin + (IaiMax - IaiMin)*iaiCharge;
+                    iaiFrom = p.position.x;
+                    iaiTo = std::max(LeftEdge, std::min(iaiFrom + facing*dist, RightEdge));
+                    iaiMarks.clear(); iaiCut.clear();
+                    for (size_t i = 0; i < enemies.size(); i++) {
+                        float along = (enemies[i].x - iaiFrom)*facing;
+                        if (enemies[i].hp > 0 && along >= -4 && along <= std::abs(iaiTo - iaiFrom) + 8) iaiCut.push_back(i);
+                    }
+                    iaiDone = false;
+                    p.skills[SkillE].start(IaiCooldown);
+                    enter(State::IaiDash);
+                }
+            } break;
+            case State::IaiDash:
+                p.invulnerable = std::max(p.invulnerable, 0.1f);
+                p.position.x = iaiFrom + (iaiTo - iaiFrom)*stepProgress(stateTime, 0, IaiDashTime);
+                if (stateTime >= IaiDashTime) enter(State::IaiAfter);
+                break;
+            case State::IaiAfter:
+                if (!iaiDone && stateTime >= IaiDelay) {        // The cuts left behind burst
+                    iaiDone = true;
+                    iaiBurst = 0;
+                    iaiMarks.clear();
+                    for (size_t i : iaiCut) if (i < enemies.size() && enemies[i].hp > 0) { iaiMarks.push_back(enemies[i].x); strike(enemies[i], IaiDamage); }
+                    if (ultTime > 0)                            // With the burning sword it also throws a wave
+                        waves.push_back({p.position.x + facing*18, p.position.y - 2, facing, 0, std::vector<bool>(enemies.size(), false), (waveCount++%2 ? WaveTip : -WaveTip)});
+                }
+                if (stateTime >= IaiDelay + IaiSheathe) enter(State::Idle);
+                break;
+            case State::ClawThrow: {
+                float tip = clawTip(p);
+                for (size_t i = 0; i < enemies.size() && hooks.size() < size_t(ClawMax); i++) {
+                    bool taken = false;
+                    for (const Hooked& h : hooks) taken = taken || h.enemy == i;
+                    float along = (enemies[i].x - handX(p))*facing, reach = (tip - handX(p))*facing;
+                    if (taken || enemies[i].hp <= 0 || along < -6 || along > reach + 8) continue;
+                    hooks.push_back({i, enemies[i].x, enemies[i].x});
+                    strike(enemies[i], ClawDamage);
+                }
+                if (stateTime >= ClawWind + ClawFly) {
+                    if (hooks.empty()) { p.skills[SkillR].start(ClawMissCooldown); enter(State::Idle); }   // Caught nothing
+                    else enter(State::ClawPull);
+                }
+            } break;
+            case State::ClawPull: {
+                float k = stepProgress(stateTime, 0, ClawPull);
+                for (size_t n = 0; n < hooks.size(); n++) {
+                    Hooked& h = hooks[n];
+                    if (h.enemy >= enemies.size()) continue;
+                    Enemy& e = enemies[h.enemy];
+                    float target = p.position.x + facing*(30 + 13*n);
+                    e.x = h.from + (target - h.from)*k;
+                    e.windup = 0;
+                    e.cooldown = std::max(e.cooldown, ClawStun);
+                    h.at = e.x;
+                }
+                if (stateTime >= ClawPull) { stunLeft = ClawStun; enter(State::Idle); }
+            } break;
+            default: break;
+        }
+    }
+    void updateSkillEffects(std::vector<Enemy>& enemies, float dt) {
+        if (iaiBurst >= 0) { iaiBurst += dt; if (iaiBurst > 0.4f) iaiBurst = -1; }
+        if (stunLeft > 0) {
+            stunLeft = std::max(0.f, stunLeft - dt);
+            for (Hooked& h : hooks) if (h.enemy < enemies.size()) { enemies[h.enemy].windup = 0; h.at = enemies[h.enemy].x; }
+            if (stunLeft <= 0) hooks.clear();
+        }
+    }
+    static void slashLine(float x0, float y, float x1, float w, float alpha, int seed) {
+        float len = std::abs(x1 - x0), dir = x1 > x0 ? 1.f : -1.f;
+        for (float s = 0; s <= len; s += 1) {
+            float f = s/std::max(len, 1.f), ww = w*std::sin(PI*std::min(1.f, f*1.05f)) + (noise(std::round(s/3), float(seed), 0) - .5f)*1.5f;
+            if (ww <= 0) continue;
+            float x = x0 + dir*s;
+            DrawRectangleV({std::round(x), std::round(y - ww)}, {1, std::round(2*ww) + 1}, Fade(Color{5, 6, 12, 255}, alpha));
+            DrawRectangleV({std::round(x), std::round(y - ww*.8f)}, {1, std::round(ww*1.6f) + 1}, Fade(Color{63, 134, 255, 255}, alpha));
+            DrawRectangleV({std::round(x), std::round(y - ww*.55f)}, {1, std::round(ww*1.1f) + 1}, Fade(Color{143, 208, 255, 255}, alpha));
+            DrawRectangleV({std::round(x), std::round(y - ww*.25f)}, {1, std::max(1.f, std::round(ww*.5f))}, Fade(WHITE, alpha));
+        }
+    }
+    static void crossCut(float x, float y, float r, float alpha) {   // An X of light on a cut enemy
+        for (float s = -r; s <= r; s += .5f)
+            for (float side : {-1.f, 1.f}) {
+                float w = 2.2f*(1 - std::abs(s)/r);
+                for (float k = -w; k <= w; k += .7f) {
+                    float q = std::abs(k)/std::max(w, .1f);
+                    Color c = q < .3f ? WHITE : q < .65f ? Color{143, 208, 255, 255} : Color{63, 134, 255, 255};
+                    DrawRectangleV({std::round(x + s + k*.7f), std::round(y + side*s - k*.7f)}, {1, 1}, Fade(c, alpha));
+                }
+            }
+    }
+    static void chainLinks(float x0, float x1, float y, float alpha) {
+        float len = std::abs(x1 - x0), dir = x1 > x0 ? 1.f : -1.f;
+        DrawRectangleV({std::min(x0, x1), y - 1}, {len, 2}, Fade(Color{46, 87, 214, 255}, .35f*alpha));    // Glow
+        for (float s = 3; s < len; s += 8) {
+            bool flat = int(s/8)%2;
+            float cx = x0 + dir*s, ry = flat ? 1.6f : 3.6f;
+            for (float g = 0; g < 2*PI; g += .12f)
+                DrawRectangleV({std::round(cx + std::cos(g)*5), std::round(y + std::sin(g)*ry)}, {1, 1},
+                               Fade(std::sin(g) < 0 ? Color{143, 208, 255, 255} : Color{11, 16, 48, 255}, alpha));
+        }
+    }
+    static void clawHead(float x, float y, float dir, bool closed) {
+        for (float yy = -5; yy <= 5; yy += .5f)              // Palm
+            for (float xx = -6; xx <= 3; xx += .5f)
+                if (xx*xx/34 + yy*yy/28 <= 1)
+                    DrawRectangleV({std::round(x + dir*xx*.95f), std::round(y + yy*.95f)}, {1, 1},
+                                   xx > 1.2f ? Color{63, 134, 255, 255} : yy < -3 ? Color{34, 48, 106, 255} : Color{11, 13, 28, 255});
+        for (int i = 0; i < 4; i++) {                        // Four hooked talons
+            float base = (i - 1.5f)*3.4f, spread = closed ? .25f : .9f, side = base < 0 ? -1.f : 1.f;
+            for (float s = 0; s < 12; s += .3f) {
+                float f = s/12, bend = closed ? -side*f*f*7.5f : side*f*f*2.2f*.6f;
+                float xx = 3 + s*std::cos((i - 1.5f)*.35f*spread), yy = base*(1 + spread*f) + bend;
+                Color c = f > .75f ? Color{234, 248, 255, 255} : Color{20, 26, 51, 255};
+                DrawRectangleV({std::round(x + dir*xx*.95f), std::round(y + yy*.95f)}, {1, 1}, c);
+            }
+        }
+    }
+    void drawSkills(const Player& p) const {
+        float chestY = p.position.y - 8;
+        if (state == State::IaiCharge) {
+            float c = iaiCharge, dist = std::abs(std::max(LeftEdge, std::min(p.position.x + facing*(IaiMin + (IaiMax - IaiMin)*c), RightEdge)) - p.position.x);
+            for (int i = 0; i < 14; i++) {                  // Energy drawn into the hilt, faster as it fills
+                float g = noise(float(i), 1, 0)*2*PI, ph = std::fmod(stateTime*(1.2f + c*2) + noise(float(i), 2, 0), 1.f), r = 26*(1 - ph);
+                DrawRectangleV({std::round(p.position.x + facing*12 + std::cos(g)*r), std::round(chestY - 4 + std::sin(g)*r*.7f)}, {1, 1},
+                               Fade(i%3 ? Color{143, 208, 255, 255} : Color{5, 6, 12, 255}, ph));
+            }
+            for (float x = 10; x <= dist; x += 3)            // How far the dash will go, shown on the pier
+                DrawRectangleV({std::round(p.position.x + facing*x), Pier - 1}, {2, 2}, Fade(Color{234, 248, 255, 255}, .85f));
+            DrawRectangleV({std::round(p.position.x + facing*dist), Pier - 10}, {1, 10}, WHITE);
+            DrawRectangleV({p.position.x - 12, p.position.y - 58}, {24, 2}, Color{11, 16, 48, 255});      // Charge gauge
+            DrawRectangleV({p.position.x - 12, p.position.y - 58}, {std::round(24*c), 2}, Color{79, 143, 255, 255});
+            if (c >= 1 && std::fmod(stateTime, .3f) < .15f) crossCut(p.position.x + facing*12, chestY - 6, 5, 1);
+        }
+        if (state == State::IaiDash || state == State::IaiAfter || iaiBurst >= 0) {
+            float end = state == State::IaiDash ? p.position.x : iaiTo;
+            float alpha = iaiBurst >= 0 ? 1 - iaiBurst/.4f : 1, w = iaiBurst >= 0 ? 2.6f + iaiBurst*20 : 1.6f;
+            if (ultTime > 0) w *= 1.8f;
+            slashLine(iaiFrom + facing*6, chestY, end, w, alpha, 3);
+            if (iaiBurst >= 0 && iaiBurst < .3f)
+                for (float x : iaiMarks) { crossCut(x, chestY, 16, 1 - iaiBurst/.3f); spark(x, chestY + 10, 6 + iaiBurst*80, 1 - iaiBurst/.3f, int(x)); }
+        }
+        if (state == State::ClawThrow && stateTime >= ClawWind) {
+            float tip = clawTip(p), y = p.position.y - 10;
+            chainLinks(handX(p), tip, y, 1);
+            clawHead(tip, y, float(facing), false);
+            for (const Hooked& h : hooks) crossCut(h.at, y, 4, .9f);
+        } else if (state == State::ClawPull && !hooks.empty()) {
+            float y = p.position.y - 10, far = hooks.back().at - facing*10;
+            chainLinks(handX(p), far, y, 1);
+            clawHead(far, y, float(facing), true);
+        }
+        if (stunLeft > 0)                                   // Stars over the stunned
+            for (const Hooked& h : hooks)
+                for (int i = 0; i < 3; i++) {
+                    float g = stateTime*8 + i*2.1f + h.enemy;
+                    DrawRectangleV({std::round(h.at + std::cos(g)*7), std::round(Pier - 52 + std::sin(g)*2)}, {2, 1}, Color{255, 224, 138, 255});
+                }
+    }
+    // The blue afterimages left along the dash
+    void drawIaiGhosts(const Player& p, const Texture2D& sheet, float top) const {
+        if (state != State::IaiDash && !(state == State::IaiAfter && stateTime < .12f)) return;
+        float fade = state == State::IaiDash ? 1 : 1 - stateTime/.12f, size = FrameSize*SpriteScale;
+        for (int i = 1; i <= 4; i++) {
+            float x = p.position.x - facing*i*std::abs(iaiTo - iaiFrom)*.18f;
+            if ((x - iaiFrom)*facing < 0) continue;
+            DrawTexturePro(sheet, {FrameSize, 0, FrameSize*p.facing, FrameSize}, {std::round((x - size/2)*3)/3, top, size, size}, {0, 0}, 0,
+                           Fade(Color{63, 134, 255, 255}, (.55f - i*.11f)*fade));
+        }
+    }
     void drawOrbit(bool front) const {
         float t = rainTime;
         if (t < .3f || t >= 1.45f) return;
@@ -568,10 +778,11 @@ public:
         plain.load(""); burning.load("ult_");
         death = load("death"); ash = load("ash"); parryFlash = load("parry_flash");
         ultStart = load("ult_activate"); rainCast[0] = load("rain_cast"); rainCast[1] = load("ult_rain_cast");
+        iai[0] = load("iai"); iai[1] = load("ult_iai"); clawArt[0] = load("claw"); clawArt[1] = load("ult_claw");
     }
     ~Enjin() override {
         plain.unload(); burning.unload();
-        for (const Texture2D& t : {death, ash, parryFlash, ultStart, rainCast[0], rainCast[1]}) UnloadTexture(t);
+        for (const Texture2D& t : {death, ash, parryFlash, ultStart, rainCast[0], rainCast[1], iai[0], iai[1], clawArt[0], clawArt[1]}) UnloadTexture(t);
     }
     Enjin(const Enjin&) = delete;
     Enjin& operator=(const Enjin&) = delete;
@@ -588,10 +799,13 @@ public:
         updateRain(enemies, dt);
 
         // Ultimate: F when it is ready; skill 1: Q. Not from a dash, a stagger or another cast
-        bool casting = state == State::UltStart || state == State::RainCast;
-        if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && !casting && state != State::Dash && !p.staggered()) beginRain(p);
-        else if (IsKeyPressed(KEY_Q) && p.skills[SkillQ].ready() && !casting
-            && state != State::Dash && !p.staggered()) beginUlt(p);
+        bool casting = state == State::UltStart || state == State::RainCast || inSkill();
+        bool free = !casting && state != State::Dash && !p.staggered();
+        if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && free) beginRain(p);
+        else if (IsKeyPressed(KEY_Q) && p.skills[SkillQ].ready() && free) beginUlt(p);
+        else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready() && free && p.position.y >= GroundY) { queued = false; enter(State::IaiCharge); }
+        else if (IsKeyPressed(KEY_R) && p.skills[SkillR].ready() && free) { queued = false; hooks.clear(); p.skills[SkillR].start(ClawCooldown); enter(State::ClawThrow); }
+        updateSkillEffects(enemies, dt);
         if (state == State::RainCast) {
             p.invulnerable = std::max(p.invulnerable, 0.1f);    // Cannot be hurt while raising the sword
             p.position.x = lastX;
@@ -619,6 +833,12 @@ public:
             return;
         }
         readHits(p);
+        if (inSkill()) {
+            skillStep(p, enemies);
+            lastX = p.position.x;
+            lastY = p.position.y;
+            return;
+        }
 
         // main.cpp has just accepted a Shift press when dashTime is above our own hold value
         if (p.dashTime > DashHold) {
@@ -745,7 +965,7 @@ public:
     }
 
     void updateDead(Player& p, float dt) override {
-        if (state != State::Dead) { enter(State::Dead); guardMoving = false; ultTime = 0; raining = false; drops.clear(); }
+        if (state != State::Dead) { enter(State::Dead); guardMoving = false; ultTime = 0; raining = false; drops.clear(); hooks.clear(); iaiBurst = -1; }
         else stateTime += dt;
         // Killed in the air: stays thrown back until the feet touch the ground
         if (p.position.y < GroundY) stateTime = std::min(stateTime, deathTimes[0] + deathTimes[1]/2);
@@ -757,6 +977,7 @@ public:
     }
 
     void drawWave(const Wave& w) const {
+        float alpha = std::max(0.f, std::min(1.f, (WaveRange - w.age*WaveSpeed)/WaveFade));
         float tip = w.tip*DEG2RAD;
         int flicker = int(w.age*20);
         for (float deg = -80; deg <= 80; deg += 1.5f) {
@@ -772,7 +993,7 @@ public:
                 Color col = q < .15f ? WHITE : q < .35f ? Color{191, 238, 255, 255} : q < .6f ? Color{79, 143, 255, 255}
                           : q < .8f ? Color{29, 67, 196, 255} : Color{5, 6, 12, 255};
                 if (z < 0) col = ColorLerp(col, BLACK, -z/WaveRadius*0.5f);     // The far end is darker
-                DrawRectangleV({std::round(w.x + w.dir*(xr - k)), std::round(w.y - yr)}, {std::max(1.f, s), std::max(1.f, s)}, col);
+                DrawRectangleV({std::round(w.x + w.dir*(xr - k)), std::round(w.y - yr)}, {std::max(1.f, s), std::max(1.f, s)}, Fade(col, alpha));
             }
         }
     }
@@ -815,6 +1036,11 @@ public:
             case State::Walk: sheet = &s.walk; frame = int(stateTime*10)%6; break;
             case State::Land: sheet = &s.jump; frame = JumpLand; break;
             case State::UltStart: sheet = &ultStart; frame = ultStartFrame(); break;
+            case State::IaiCharge: sheet = &iai[ultTime > 0]; frame = 0; break;
+            case State::IaiDash: sheet = &iai[ultTime > 0]; frame = 1; break;
+            case State::IaiAfter: sheet = &iai[ultTime > 0]; frame = stateTime < IaiDelay ? 2 : 3; break;
+            case State::ClawThrow: sheet = &clawArt[ultTime > 0]; frame = stateTime < ClawWind ? 0 : 1; break;
+            case State::ClawPull: sheet = &clawArt[ultTime > 0]; frame = stateTime < ClawPull*.8f ? 2 : 3; break;
             case State::RainCast:       // Raises the sword, holds it up while the swords circle, then points ahead
                 sheet = &rainCast[ultTime > 0];
                 frame = stateTime < .15f ? 0 : stateTime < .3f ? 1 : stateTime < 1.45f ? 2 : 3;
@@ -877,7 +1103,9 @@ public:
         drawMotes(false);       // The far side of the flurry's cuts goes behind Enjin
         drawSwirl(p, false);
         drawRainBehind();
+        drawIaiGhosts(p, iai[ultTime > 0], dest.y);
         DrawTexturePro(*sheet, source, dest, {0, 0}, 0, WHITE);
+        drawSkills(p);
         drawSwirl(p, true);
         drawRainFront();
 
