@@ -6,7 +6,7 @@
 #include <cmath>
 
 namespace {
-constexpr float Gravity = BodyGravity, FastGravity = 1000;     // Same as movePlayer() in main.cpp
+constexpr float FastFall = 1000/BodyGravity;     // Holding S, same as movePlayer() in main.cpp
 constexpr float ViewWidth = 640, ViewHeight = 360;
 constexpr float SafeTime = .8f;
 }
@@ -66,10 +66,13 @@ void LevelPlay::drawClear(int screenWidth) const {
     if (!done) return;
     const char* title = "LEVEL CLEAR";
     const char* line = TextFormat("Time %d:%02d   Deaths %d   |   %s   |   T: play again", int(clock)/60, int(clock)%60, falls,
-                                  testing ? "F5: back to editor" : "Enter: choose a level");
+                                  testing ? "F5: back to editor" : level.next.empty() ? "Enter: choose a level" : "Enter: next level");
     DrawRectangle(0, 170, screenWidth, 170, Fade(GetColor(0x1c2835ff), .85f));
     DrawText(title, (screenWidth - MeasureText(title, 70))/2, 190, 70, GetColor(0xffdb9fff));
     DrawText(line, (screenWidth - MeasureText(line, 28))/2, 285, 28, RAYWHITE);
+    if (level.next.empty()) return;
+    const char* next = TextFormat("Next: %s", level.next.c_str());
+    DrawText(next, screenWidth - 40 - MeasureText(next, 28), 190, 28, GetColor(0xffdb9fff));
 }
 
 PlayTest::PlayTest(const Level& l, const TileSet& s, const SpriteCharacter* c, UnitArt& art, bool test)
@@ -119,10 +122,10 @@ void PlayTest::update(float dt) {
     if (dashTime <= 0 && direction && actionTime < 0) facing = direction;
     if (alive && IsKeyPressed(KEY_LEFT_SHIFT) && dashTime <= 0) dashTime = movement.dashDuration;
     if (alive && body.grounded && (IsKeyPressed(KEY_W) || IsKeyPressed(KEY_SPACE)))
-        body.verticalSpeed = -std::sqrt(2*Gravity*stats.jumpHeight*TileSize);
+        body.verticalSpeed = -std::sqrt(2*BodyGravity*stats.jumpHeight*TileSize);
     if (alive && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && actionTime < 0) { actionTime = 0; hurtTime = -1; swing++; }
     const bool dropDown = alive && body.grounded && IsKeyPressed(KEY_S);
-    body.verticalSpeed += (alive && IsKeyDown(KEY_S) ? FastGravity : Gravity)*dt;
+    body.verticalSpeed += level.pull()*(alive && IsKeyDown(KEY_S) ? FastFall : 1)*dt;
     if (body.grounded) ground = groundPhysics(level, set, body);
     // After a dash on ice the character slides on at running speed
     if (dashTime > 0) speed = stats.runSpeed*facing;
@@ -164,7 +167,7 @@ void PlayTest::draw(int screenWidth, int screenHeight) {
             else if (hurtTime >= 0) frame = character->onceFrame(row = RowHurt, hurtTime);
             else if (!body.grounded) {      // First frame at take-off, last frame when falling as fast as it jumped
                 row = RowJump;
-                const float jump = std::max(1.f, std::sqrt(2*Gravity*stats.jumpHeight*TileSize));
+                const float jump = std::max(1.f, std::sqrt(2*BodyGravity*stats.jumpHeight*TileSize));
                 const int count = std::max(1, stats.frames[RowJump]);
                 frame = std::max(0, std::min(int((body.verticalSpeed/jump + 1)/2*count), count - 1));
             }

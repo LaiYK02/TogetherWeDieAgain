@@ -52,6 +52,19 @@ class LevelSelect {
         if (index < int(heroes.size())) hero.reset(heroFactory(heroes[index].c_str())());
         else characterNote = character.load(imported[index - heroes.size()]);
     }
+    void start() {
+        if (hero) play.reset(new HeroPlay(level, set, heroes[characterIndex], art, false));
+        else play.reset(new PlayTest(level, set, character.texture.id ? &character : nullptr, art, false));
+    }
+    void playNext() {                   // After winning; the list again when there is no next level
+        play.reset();
+        const std::string next = level.next;
+        if (next.empty()) return;
+        const int index = int(std::find(levels.begin(), levels.end(), next) - levels.begin());
+        if (index == int(levels.size())) { note = "The next level \"" + next + "\" does not exist"; return; }
+        chooseLevel(index);
+        if (problem.empty()) start();
+    }
     // Standing still, position like a body
     void drawChosen(Vector2 p, int facing, int frame) {
         if (hero) drawStanding(*hero, p, facing);
@@ -83,6 +96,10 @@ class LevelSelect {
                  int(mapArea.x), int(mapArea.y + mapArea.height) + 16, 24, RAYWHITE);
         DrawText(level.hasGoal() ? "To win: reach the flag" : enemies ? "To win: defeat all enemies" : "No goal: just walk around",
                  int(mapArea.x), int(mapArea.y + mapArea.height) + 48, 24, gold);
+        std::string more;
+        if (level.gravity != 100) more = "Gravity " + std::to_string(level.gravity) + "%";
+        if (!level.next.empty()) more += (more.empty() ? "Next: " : "   |   Next: ") + level.next;
+        DrawText(more.c_str(), int(mapArea.x + mapArea.width) - MeasureText(more.c_str(), 24), int(mapArea.y + mapArea.height) + 48, 24, quiet);
     }
     void drawCharacter() {
         const Rectangle area{1440, 470, 380, 240};
@@ -113,7 +130,8 @@ public:
     // Returns true for "back to the heroes"
     bool frame(float dt) {
         if (play) {
-            if (IsKeyPressed(KEY_ESCAPE) || (play->cleared() && IsKeyPressed(KEY_ENTER))) play.reset();
+            if (IsKeyPressed(KEY_ESCAPE)) play.reset();
+            else if (play->cleared() && IsKeyPressed(KEY_ENTER)) playNext();
             else {
                 play->update(dt);
                 play->draw(ScreenW, 1080);
@@ -157,15 +175,12 @@ public:
         const bool ready = !levels.empty() && problem.empty();
         if (!ready) GuiDisable();
         GuiSetStyle(DEFAULT, TEXT_SIZE, 30);
-        const bool start = GuiButton({(ScreenW - 560)/2.f, 875, 560, 85}, "#131# PLAY") || IsKeyPressed(KEY_ENTER);
+        const bool go = GuiButton({(ScreenW - 560)/2.f, 875, 560, 85}, "#131# PLAY") || IsKeyPressed(KEY_ENTER);
         GuiSetStyle(DEFAULT, TEXT_SIZE, 20);
         GuiEnable();
         const char* hint = "Up / Down level  |  Left / Right character  |  Enter to play  |  Esc back to heroes";
         DrawText(hint, (ScreenW - MeasureText(hint, 26))/2, 1000, 26, quiet);
-        if (start && ready) {
-            if (hero) play.reset(new HeroPlay(level, set, heroes[characterIndex], art, false));
-            else play.reset(new PlayTest(level, set, character.texture.id ? &character : nullptr, art, false));
-        }
+        if (go && ready) start();
         return back;
     }
 };

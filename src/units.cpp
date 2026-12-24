@@ -12,7 +12,7 @@ namespace {
 constexpr float SwordSight = 155, BowSight = 218, SightHeight = 50, WalkSpeed = 40, SwordStop = 26, SwordReach = 33;
 constexpr float SwordWindup = .34f, BowWindup = .55f, SwordCooldown = .88f, BowCooldown = 1.35f;
 constexpr float SwordDamage = 12, ArrowDamage = 8, ArrowSpeed = 170;
-constexpr float KnockSpeed = 160, KnockDrag = 10, Gravity = BodyGravity;
+constexpr float KnockSpeed = 160, KnockDrag = 10, SpikePause = .8f;     // SpikePause: the same as for the player
 constexpr float Recover = .25f, HurtTime = .3f, FadeTime = .35f, NumberTime = .8f, TalkDistance = 60;
 
 float windupOf(const Unit& unit) { return unit.kind == UnitKind::Archer ? BowWindup : SwordWindup; }
@@ -187,19 +187,30 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
                 const bool held = a.effect.remaining > 0 && a.effect.speed == 0;
                 const float own = advanceEffect(a, dt);
                 a.forcedTime = std::max(0.f, a.forcedTime - dt);
-                if (held || a.forcedTime > 0) a.push = 0;
+                if (held || a.forcedTime > 0) a.push = a.speed = 0;
                 if (a.forcedTime > 0) a.attackAge = -1;
                 else if (own > 0 && a.deadAge < 0) damage += updateEnemy(a, index, own, player, playerAlive, dodging, defender);
             }
         }
         if (a.unit.kind != UnitKind::Npc) index++;
         a.walk = a.moving ? a.walk + dt : 0;
-        a.body.verticalSpeed += Gravity*dt;
-        const TilePhysics& ground = groundPhysics(level, set, a.body);
-        const float step = a.moving ? std::min(WalkSpeed*ground.speed/100*dt, std::max(0.f, std::abs(dx) - SwordStop)) : 0;
-        moveBody(level, set, a.body, a.facing*step + (a.push + ground.push)*dt, a.body.verticalSpeed*dt, false);
+        a.body.verticalSpeed += level.pull()*dt;
+        if (a.body.grounded) a.ground = groundPhysics(level, set, a.body);
+        const float walk = a.moving && dt > 0 ? std::min(WalkSpeed*a.ground.speed/100, std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
+        a.speed = approachSpeed(a.speed, a.facing*walk, a.ground.friction, dt);
+        moveBody(level, set, a.body, (a.speed + a.push + (a.body.grounded ? a.ground.push : 0))*dt, a.body.verticalSpeed*dt, false);
+        if (a.body.hitWall) a.speed = 0;
         bounceBody(level, set, a.body);
-        a.push *= std::exp(-KnockDrag*dt);
+        a.push *= std::exp(-KnockDrag*std::max(.1f, a.ground.friction/100)*dt);     // Slides further on ice
+        a.spikes = std::max(0.f, a.spikes - dt);
+        const float spikes = hazardDamage(level, set, a.body.position);
+        if (spikes > 0 && a.spikes <= 0 && a.deadAge < 0 && a.unit.kind != UnitKind::Npc) {
+            a.spikes = SpikePause;
+            a.hp = std::max(0.f, a.hp - spikes);
+            a.hurtAge = 0;
+            numbers.push_back({{a.body.position.x, a.body.position.y - 26}, int(spikes), 0});
+            if (a.hp <= 0) { a.deadAge = 0; a.attackAge = -1; }
+        }
         if (a.deadAge < 0 && a.body.position.y - BodyHead > level.height*TileSize) { a.hp = 0; a.deadAge = 100; }   // Fell out
     }
     for (Arrow& arrow : arrows) {

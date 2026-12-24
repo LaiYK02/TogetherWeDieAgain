@@ -214,6 +214,25 @@ void Level::resize(int newWidth, int newHeight) {
 
 Vector2 standOn(int x, int y) { return {(x + .5f)*TileSize, float((y + 1)*TileSize) - BodyFeet}; }
 Vector2 Level::startPosition() const { return standOn(startX, startY); }
+float Level::pull() const { return BodyGravity*gravity/100; }
+
+int relinkLevels(const std::string& from, const std::string& to) {
+    int changed = 0;
+    for (const std::string& id : listLevels()) {
+        Level level;
+        if (!level.load(levelPath(id)).empty() || level.next != from) continue;
+        level.next = to == id ? "" : to;
+        if (level.save(levelPath(id)).empty()) changed++;
+    }
+    return changed;
+}
+std::string deleteLevel(const std::string& id) {
+    const std::string folder = std::string(GetApplicationDirectory()) + "levels/deleted";
+    if (!DirectoryExists(folder.c_str())) MakeDirectory(folder.c_str());
+    std::string target = folder + "/" + id + ".txt";
+    for (int n = 2; FileExists(target.c_str()); n++) target = folder + "/" + id + "_" + std::to_string(n) + ".txt";
+    return std::rename(levelPath(id).c_str(), target.c_str()) == 0 ? "" : "Could not delete " + id;
+}
 
 std::string Level::save(const std::string& path) const {
     std::ostringstream out;
@@ -228,6 +247,8 @@ std::string Level::save(const std::string& path) const {
         }
         out << '\n';
     }
+    if (gravity != 100) out << "gravity " << gravity << '\n';
+    if (!next.empty()) out << "next " << next << '\n';
     if (hasGoal()) out << "goal " << goalX << ' ' << goalY << '\n';
     // unit <kind> <x> <y> <facing> <hp> <look, - for the normal picture> <text>
     for (const Unit& u : units)
@@ -258,9 +279,17 @@ std::string Level::load(const std::string& path) {
             || std::stoi(word) >= SetTiles) return next.id + ": bad tile \"" + word + "\"";
         tile = std::stoi(word);
     }
-    while (in >> word) {            // Levels without goal and units simply end here
+    while (in >> word) {            // All of these lines are optional
         if (word == "goal") {
             if (next.hasGoal() || !(in >> next.goalX >> next.goalY) || !next.inside(next.goalX, next.goalY)) return next.id + ": bad goal line";
+            continue;
+        }
+        if (word == "gravity") {
+            if (!(in >> next.gravity) || next.gravity < MinGravity || next.gravity > MaxGravity) return next.id + ": bad gravity line";
+            continue;
+        }
+        if (word == "next") {
+            if (!next.next.empty() || !(in >> next.next) || !validId(next.next)) return next.id + ": bad next line";
             continue;
         }
         Unit u;

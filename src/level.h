@@ -60,7 +60,10 @@ struct Level {
     int goalX = -1, goalY = -1;             // Tile the flag stands in, -1 = no goal
     std::vector<int> tiles;                 // Row by row from the top left, 0-63 or NoTile
     std::vector<Unit> units;                // Enemies and NPCs
+    int gravity = 100;                      // Percent. Jumps start equally fast, so less gravity makes them higher
+    std::string next;                       // Level ID played after winning this one, or empty
 
+    float pull() const;                     // The gravity in pixels per second, every second
     Level() : tiles(width*height, NoTile) {}
     bool hasGoal() const { return goalX >= 0; }     // Without one the level is won by defeating all enemies
     bool inside(int x, int y) const { return x >= 0 && y >= 0 && x < width && y < height; }
@@ -71,6 +74,12 @@ struct Level {
     std::string save(const std::string& path) const;    // Both return an error, empty when fine
     std::string load(const std::string& path);          // Leaves the level alone on an error
 };
+
+constexpr int MinGravity = 20, MaxGravity = 200;
+// Points every level whose next level is "from" to "to" (empty = no next level). Returns how many.
+int relinkLevels(const std::string& from, const std::string& to);
+// Moves the file to levels/deleted, so it can be brought back by hand. Returns an error, empty when fine.
+std::string deleteLevel(const std::string& id);
 
 // Copies a tile set picture into resources/tilesets. Never replaces another one. Returns an error, empty when fine.
 std::string importTileSet(const std::string& picture, std::string& newId);

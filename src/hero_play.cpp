@@ -109,8 +109,13 @@ void HeroPlay::move(float dt) {
     float dx = player.position.x - pier.x, dy = player.position.y - pier.y;
     if (dt > 0) {
         if (standing && player.verticalSpeed == 0) {        // Nothing holds it up when the tile ends
-            player.verticalSpeed = BodyGravity*dt;
+            player.verticalSpeed = level.pull()*dt;
             dy = player.verticalSpeed*dt;
+        } else if (level.gravity != 100) {                  // The shared movement fell with the pier's gravity
+            const float jump = hero->movementSettings().jumpTimeScale;
+            const float extra = (IsKeyDown(KEY_S) ? 1000 : BodyGravity)*jump*jump*(level.gravity - 100)/100*dt;
+            player.verticalSpeed += extra;
+            dy += extra*dt;
         }
         if (player.dodging()) speed = dx/dt;
         else {
@@ -172,7 +177,7 @@ void HeroPlay::step(float dt, float realTime) {
     } else {
         player.deadTime += dt;
         if (dt > 0) {
-            body.verticalSpeed += BodyGravity*dt;
+            body.verticalSpeed += level.pull()*dt;
             moveBody(level, set, body, 0, body.verticalSpeed*dt, false);
         }
         player.position = body.position;

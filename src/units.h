@@ -40,8 +40,9 @@ class UnitWorld {
     struct Actor {
         Unit unit;
         Body body;
-        float hp = 0, cooldown = .5f, push = 0, walk = 0, idle = 0;
+        float hp = 0, cooldown = .5f, push = 0, speed = 0, spikes = 0, walk = 0, idle = 0;
         float attackAge = -1, hurtAge = -1, deadAge = -1;   // -1 = not happening
+        TilePhysics ground;             // Of the tile stood on last: a jump keeps it, like the player
         int facing = 1, lastSwing = 0;
         bool moving = false, talking = false;
         EnemyEffect effect;             // Put on it by a hero: slowed or bound, with damage over time

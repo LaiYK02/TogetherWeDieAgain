@@ -20,7 +20,7 @@ constexpr float PanelW = 400, BarH = 76, StatusH = 44, PaletteCell = 45;
 const Rectangle mapArea{PanelW, BarH, ScreenW - PanelW, ScreenH - BarH - StatusH};
 const Rectangle palette{20, 136, PaletteCell*SetColumns, PaletteCell*SetColumns};
 constexpr size_t MaxUndo = 100;
-enum Tool { Paint, Erase, Start, Units, Goal };
+enum Tool { Paint, Erase, Start, Units, Goal, Settings };    // Settings has no tool button: "Level settings" opens it
 struct UndoStep {
     Level level;
     std::shared_ptr<TileSet> properties;    // Set when this step only changed what tiles do
@@ -47,7 +47,7 @@ class Editor {
     std::string status, asked;          // asked: action waiting for a second click
     char idText[33] = "";
     bool idEdit = false, dirty = false, stroke = false, bad = false;
-    int tile = 0, tool = Paint, scroll = 0;
+    int tile = 0, tool = Paint, scroll = 0, nextScroll = 0;
     int lastX = 0, lastY = 0;           // Last tile of the stroke
     float zoom = 1.2f;
     Vector2 view{};                     // Game position at the top left of the map area
@@ -120,6 +120,84 @@ class Editor {
         asked.clear();
         levels = listLevels();
         say("Saved levels/" + id + ".txt");
+    }
+    // ---------- the level's file ----------
+    bool writeAs(const std::string& id) {       // What is on screen, in a new file that is then open
+        level.id = id;
+        const std::string error = level.save(levelPath(id));
+        if (!error.empty()) { level.id = fileId; say(error, true); return false; }
+        fileId = id;
+        std::snprintf(idText, sizeof(idText), "%s", id.c_str());
+        dirty = false; idEdit = false;
+        asked.clear();
+        levels = listLevels();
+        return true;
+    }
+    void copyLevel() {
+        if (fileId.empty()) { say("Save the level first", true); return; }
+        const std::string old = fileId, base = old.substr(0, 24) + "_copy";
+        std::string id = base;
+        for (int n = 2; FileExists(levelPath(id).c_str()); n++) id = base + std::to_string(n);
+        const bool unsaved = dirty;
+        if (writeAs(id)) say("Copied to " + id + ", which is open now." + (unsaved ? " " + old + " stays as it was last saved." : ""));
+    }
+    void renameLevel() {
+        const std::string id = idText, old = fileId;
+        if (old.empty()) { say("Save the level first", true); return; }
+        if (id == old) { say("Type the new Level ID at the top first, then press Rename", true); return; }
+        if (!validId(id)) { say("Level ID: 1-32 letters, digits, _ or -", true); return; }
+        if (FileExists(levelPath(id).c_str())) { say("\"" + id + "\" already exists. Choose another Level ID.", true); return; }
+        if (!writeAs(id)) return;
+        if (std::remove(levelPath(old).c_str()) != 0) { say("Saved as " + id + ", but could not remove " + old, true); return; }
+        const int links = relinkLevels(old, id);
+        levels = listLevels();
+        say("Renamed " + old + " to " + id + (links ? ". Levels that lead here were changed too." : ""));
+    }
+    void removeLevel() {
+        if (fileId.empty()) { say("This level has no file yet", true); return; }
+        const std::string id = fileId;
+        if (asked != "delete " + id) { asked = "delete " + id; say("Delete " + id + "? Press Delete again to do it.", true); return; }
+        asked.clear();
+        const std::string error = deleteLevel(id);
+        if (!error.empty()) { say(error, true); return; }
+        relinkLevels(id, "");
+        levels = listLevels();
+        dirty = false;
+        if (levels.empty()) create(); else open(levels[0]);
+        say("Deleted " + id + ". The file is kept in levels/deleted.");
+    }
+    void drawSettings() {
+        const Color gold = GetColor(0xffdb9fff), quiet = GetColor(0xa5b9b4ff);
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) changing = false;
+        DrawText("LEVEL SETTINGS", 20, 92, 22, gold);
+        float gravity = float(level.gravity);
+        propertySlider({20, 130, 390, 32}, "Gravity %", gravity, MinGravity, MaxGravity, 10);
+        if (int(gravity) != level.gravity) {
+            if (!changing) { remember(); changing = true; }
+            level.gravity = int(gravity);
+        }
+        DrawText("For the player and all enemies.\nLess: jumps get higher.", 20, 172, 18, quiet);
+
+        DrawText("NEXT LEVEL AFTER WINNING", 20, 236, 22, gold);
+        std::vector<std::string> choices = {""};
+        for (const std::string& id : levels) if (id != fileId) choices.push_back(id);
+        if (std::find(choices.begin(), choices.end(), level.next) == choices.end()) choices.push_back(level.next);
+        std::string names = "none";
+        int now = 0;
+        for (size_t i = 1; i < choices.size(); i++) {
+            const bool missing = std::find(levels.begin(), levels.end(), choices[i]) == levels.end();
+            names += ";" + choices[i] + (missing ? " (missing)" : "");
+            if (choices[i] == level.next) now = int(i);
+        }
+        int picked = now;
+        GuiListView({20, 268, 360, 220}, names.c_str(), &nextScroll, &picked);
+        if (picked != now && picked >= 0) { remember(); level.next = choices[picked]; }
+
+        DrawText("THIS LEVEL", 20, 512, 22, gold);
+        if (GuiButton({20, 544, 114, 44}, "Copy")) copyLevel();
+        if (GuiButton({143, 544, 114, 44}, "Rename")) renameLevel();
+        if (GuiButton({266, 544, 114, 44}, "Delete")) removeLevel();
+        DrawText("Rename: first type the new\nLevel ID at the top.", 20, 602, 18, quiet);
     }
     void startPlay() {
         const std::string problem = levelProblem(level, set);
@@ -222,6 +300,7 @@ class Editor {
         const bool left = IsMouseButtonDown(MOUSE_BUTTON_LEFT), right = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
         const bool pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
         if (!left && !right) stroke = false;
+        if (tool == Settings) { if (over && pressed) idEdit = false; return; }
         if (tool == Goal) {
             if (over && pressed) {
                 idEdit = false;
@@ -463,7 +542,9 @@ class Editor {
         if (GuiButton({1400, 16, 220, 44}, "#149# Characters")) { idEdit = false; textEdit = false; onCharacters = true; characters.enter(); }
         if (GuiButton({1640, 16, 260, 44}, "#131# Play test (F5)")) startPlay();
 
-        if (tool == Units) drawUnitPanel();
+        if (GuiButton({1030, 16, 220, 44}, "#142# Level settings")) { select(-1); tool = tool == Settings ? Paint : Settings; }
+        if (tool == Settings) drawSettings();
+        else if (tool == Units) drawUnitPanel();
         else {
             DrawText("TILE SET", 20, 92, 22, GetColor(0xffdb9fff));
             if (GuiButton({140, 86, 36, 36}, "<")) nextTileSet(-1);
