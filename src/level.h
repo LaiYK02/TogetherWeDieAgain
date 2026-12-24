@@ -9,7 +9,7 @@ constexpr int SetColumns = 8, SetTiles = SetColumns*SetColumns;     // A tile se
 constexpr int NoTile = -1;
 constexpr int MinWidth = 20, MaxWidth = 200, MinHeight = 12, MaxHeight = 60;    // In tiles
 
-// What a tile does. The order is the order of the buttons in the editor.
+// What a tile does. The order is the order of the buttons in the editor (Empty is called "Decor" there).
 enum class TileKind { Empty, Solid, OneWay, Hazard };
 
 // How a tile feels. Friction, speed, push and bounce count while standing on it (solid and one-way).
@@ -47,9 +47,14 @@ struct Unit {
     UnitKind kind = UnitKind::Swordsman;
     int x = 0, y = 0, facing = -1;          // Tile whose bottom edge it stands on
     int hp = 100;                           // NPCs cannot be hurt
+    float attack = -1, speed = -1, sight = -1, pause = -1;  // See unitFields; below 0 = normal for its kind
     std::string look;                       // Imported character that replaces the normal picture, or empty
     std::string text;                       // What an NPC says when the player is near
 };
+// Properties of enemies that can be changed one by one
+struct UnitField { const char* key; const char* label; float Unit::* value; float low, high, step; float normal[2]; bool archer; };
+extern const std::vector<UnitField> unitFields;         // normal: of a swordsman, of an archer. archer: archers have it too
+float unitStat(const Unit& unit, float Unit::* value);
 Vector2 standOn(int x, int y);              // Centre of a body that stands on the bottom edge of this tile
 
 // levels/<id>.txt, a text file so git can merge it
@@ -62,6 +67,10 @@ struct Level {
     std::vector<Unit> units;                // Enemies and NPCs
     int gravity = 100;                      // Percent. Jumps start equally fast, so less gravity makes them higher
     std::string next;                       // Level ID played after winning this one, or empty
+
+    std::string background;                 // See background.h
+    std::string music;                      // See audio.h, or empty
+    int musicVolume = 60;                   // Percent
 
     float pull() const;                     // The gravity in pixels per second, every second
     Level() : tiles(width*height, NoTile) {}
@@ -83,8 +92,8 @@ std::string deleteLevel(const std::string& id);
 
 // Copies a tile set picture into resources/tilesets. Never replaces another one. Returns an error, empty when fine.
 std::string importTileSet(const std::string& picture, std::string& newId);
-// Copies a picture to <folder>/<id>.png; the id is its file name, cleaned, with a number when it is taken
-std::string copyPicture(const std::string& picture, const std::string& folder, std::string& newId);
+// Copies a file to <folder>/<id>.<its type>; the id is its file name, cleaned, with a number when it is taken
+std::string copyFile(const std::string& file, const std::string& folder, std::string& newId);
 
 bool validId(const std::string& id);        // Letters, digits, _ and - only: it becomes a file name
 bool writeTextFile(const std::string& path, const std::string& text);    // Keeps the old file when it fails
@@ -112,6 +121,6 @@ float hazardDamage(const Level& level, const TileSet& set, Vector2 position);   
 constexpr float BodyGravity = 510;          // Same as the heroes
 const TilePhysics& groundPhysics(const Level& level, const TileSet& set, const Body& body);     // Normal ground in the air
 float approachSpeed(float speed, float wanted, float friction, float dt);   // Speeding up and braking on a tile
-void bounceBody(const Level& level, const TileSet& set, Body& body);        // Call after moveBody()
+bool bounceBody(const Level& level, const TileSet& set, Body& body);        // Call after moveBody(); true when thrown up
 // Moves and stops at tiles. dropDown: fall through the one-way platform under the feet.
 void moveBody(const Level& level, const TileSet& set, Body& body, float dx, float dy, bool dropDown);

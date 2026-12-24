@@ -1,6 +1,8 @@
 // Level and character select for levels made in the editor. See level_select.h.
 #include "level_select.h"
+#include "audio.h"
 #include "hero_play.h"
+#include "hero_select.h"
 #include "level.h"
 #include "play_test.h"
 #include "raygui.h"
@@ -29,6 +31,7 @@ class LevelSelect {
     SpriteCharacter character;              // The chosen one is this or the hero
     std::unique_ptr<Character> hero;
     UnitArt art;
+    Background background;
     std::unique_ptr<LevelPlay> play;
     std::string problem, note, characterNote;   // problem: the level cannot be played
     bool readable = false;              // The level file could be loaded
@@ -42,6 +45,11 @@ class LevelSelect {
         readable = problem.empty();
         if (!readable) return;
         note = set.load(level.tileset);         // Playable without its picture
+        const std::string& missing = background.load(level.background);
+        if (note.empty()) note = missing;
+        const std::vector<std::string> music = listMusic();
+        if (note.empty() && !level.music.empty() && std::find(music.begin(), music.end(), level.music) == music.end())
+            note = "Music \"" + level.music + "\" is missing";
         problem = levelProblem(level, set);
     }
     void chooseCharacter(int index) {
@@ -84,7 +92,7 @@ class LevelSelect {
         camera.zoom = zoom;
         BeginScissorMode(int(mapArea.x), int(mapArea.y), int(mapArea.width), int(mapArea.height));
         BeginMode2D(camera);
-            drawSky({0, 0, w, h});
+            background.draw({0, 0, w, h}, .5f);
             drawTiles(level, set, {camera.target.x, 0, mapArea.width/zoom, h});
             if (level.hasGoal()) drawGoal(standOn(level.goalX, level.goalY), time);
             for (const Unit& unit : level.units) art.drawIdle(unit, standOn(unit.x, unit.y), WHITE);
@@ -121,15 +129,18 @@ class LevelSelect {
 public:
     LevelSelect() {
         for (const std::string& id : heroes) characters.push_back(heroLabel(id));
-        characters.insert(characters.end(), imported.begin(), imported.end());
+        for (const std::string& id : imported) characters.push_back(id + " (no skills)");
         if (!levels.empty()) chooseLevel(0);
-        if (!characters.empty()) chooseCharacter(0);
+        // Starts with the hero of the select screen
+        const auto last = lastHeroChoice() ? std::find(heroes.begin(), heroes.end(), lastHeroChoice()) : heroes.end();
+        if (!characters.empty()) chooseCharacter(last == heroes.end() ? 0 : int(last - heroes.begin()));
     }
     ~LevelSelect() { set.unload(); character.unload(); }
 
     // Returns true for "back to the heroes"
     bool frame(float dt) {
         if (play) {
+            if (IsKeyPressed(KEY_M)) toggleMute();
             if (IsKeyPressed(KEY_ESCAPE)) play.reset();
             else if (play->cleared() && IsKeyPressed(KEY_ENTER)) playNext();
             else {

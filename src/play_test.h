@@ -1,6 +1,7 @@
 #pragma once
 // Plays a level: F5 in the editor (testing) and MY LEVELS on the hero select screen. With an imported
 // character, or a simple stand-in when there is none. Coded heroes are played by hero_play.cpp.
+#include "background.h"
 #include "level.h"
 #include "sprite_character.h"
 #include "units.h"
@@ -11,6 +12,7 @@ protected:
     const Level& level;
     const TileSet& set;
     UnitWorld units;
+    Background background;
     bool testing;                       // Started from the editor
     bool hasEnemies, done = false;      // done: the goal was reached, or every enemy defeated
     float clock = 0;                    // Stops when done
@@ -19,12 +21,13 @@ protected:
     void restart() { falls = 0; clock = 0; done = false; }
     void checkWon(float dt, Vector2 player, bool alive);
     Rectangle viewAt(Vector2 player) const;     // Follows the player but never shows anything outside the level
+    void drawBackground(int screenWidth, int screenHeight, Rectangle view) const;
     void drawWorld(Rectangle view, const TimeStop* stop = nullptr);     // Tiles, goal and units
     void drawStatus(int x) const;
     void drawClear(int screenWidth) const;
 public:
     LevelPlay(const Level& level, const TileSet& set, UnitArt& art, bool testing);     // All must outlive this
-    virtual ~LevelPlay() = default;
+    virtual ~LevelPlay();
     LevelPlay(const LevelPlay&) = delete;
     LevelPlay& operator=(const LevelPlay&) = delete;
     bool cleared() const { return done; }
@@ -54,7 +57,6 @@ public:
     void draw(int screenWidth, int screenHeight) override;
 };
 
-void drawSky(Rectangle area);
 void drawGoal(Vector2 position, float time);     // A chequered flag, position like a body
 // The stand-in character, also shown at the player start in the editor
 void drawDummy(Vector2 position, int facing, float walk, bool airborne, Color tint);

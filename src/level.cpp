@@ -1,5 +1,6 @@
 // Level files, tile sets and tile collision. See level.h.
 #include "level.h"
+#include "background.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -147,21 +148,23 @@ std::string TileSet::load(const std::string& newId) {
     return FileExists(properties.c_str()) ? loadProperties(properties) : "";
 }
 
-std::string copyPicture(const std::string& picture, const std::string& folder, std::string& newId) {
-    std::string base = GetFileNameWithoutExt(picture.c_str());
+std::string copyFile(const std::string& file, const std::string& folder, std::string& newId) {
+    std::string type = GetFileExtension(file.c_str());
+    for (char& c : type) c = char(std::tolower((unsigned char)c));
+    std::string base = GetFileNameWithoutExt(file.c_str());
     for (char& c : base) if (!validId(std::string(1, c))) c = '_';
     base = base.substr(0, 28);      // Room for a number
-    if (base.empty()) base = "picture";
+    if (base.empty()) base = "file";
     std::string id = base;
     auto taken = [&](const char* extension) { return FileExists((folder + "/" + id + extension).c_str()); };
-    for (int n = 2; taken(".png") || taken(".txt"); n++) id = base + "_" + std::to_string(n);
+    for (int n = 2; taken(".png") || taken(".txt") || taken(type.c_str()) || taken(".ogg") || taken(".mp3") || taken(".wav"); n++) id = base + "_" + std::to_string(n);
 
     if (!DirectoryExists(folder.c_str())) MakeDirectory(folder.c_str());
     int size = 0;
-    unsigned char* data = LoadFileData(picture.c_str(), &size);
-    const bool copied = data && SaveFileData((folder + "/" + id + ".png").c_str(), data, size);
+    unsigned char* data = LoadFileData(file.c_str(), &size);
+    const bool copied = data && SaveFileData((folder + "/" + id + type).c_str(), data, size);
     UnloadFileData(data);
-    if (!copied) return "Could not copy the picture to " + folder;
+    if (!copied) return "Could not copy the file to " + folder;
     newId = id;
     return "";
 }
@@ -180,7 +183,7 @@ std::string importTileSet(const std::string& picture, std::string& newId) {
         if (std::count(set.kinds, set.kinds + SetTiles, TileKind::Empty) == SetTiles) error = "The picture is empty";
     }
     UnloadImage(image);
-    if (error.empty()) error = copyPicture(picture, std::string(GetApplicationDirectory()) + "resources/tilesets", newId);
+    if (error.empty()) error = copyFile(picture, std::string(GetApplicationDirectory()) + "resources/tilesets", newId);
     if (error.empty() && !set.saveProperties(tileSetPath(newId, ".txt"))) error = "Could not write the properties of " + newId;
     return error;
 }
@@ -212,6 +215,17 @@ void Level::resize(int newWidth, int newHeight) {
     units.erase(std::remove_if(units.begin(), units.end(), [this](const Unit& u) { return !inside(u.x, u.y); }), units.end());
 }
 
+const std::vector<UnitField> unitFields = {
+    {"attack", "Attack damage",    &Unit::attack, 1,   200, 1,   {12, 8},       true},
+    {"speed",  "Walk speed",       &Unit::speed,  0,   300, 5,   {40, 40},      false},
+    {"sight",  "Sight (px)",       &Unit::sight,  0,   640, 5,   {155, 218},    true},
+    {"pause",  "Attack pause (s)", &Unit::pause,  .1f, 5,   .1f, {.88f, 1.35f}, true},
+};
+float unitStat(const Unit& unit, float Unit::* value) {
+    if (unit.*value >= 0) return unit.*value;
+    for (const UnitField& f : unitFields) if (f.value == value) return f.normal[unit.kind == UnitKind::Archer];
+    return 0;
+}
 Vector2 standOn(int x, int y) { return {(x + .5f)*TileSize, float((y + 1)*TileSize) - BodyFeet}; }
 Vector2 Level::startPosition() const { return standOn(startX, startY); }
 float Level::pull() const { return BodyGravity*gravity/100; }
@@ -249,11 +263,18 @@ std::string Level::save(const std::string& path) const {
     }
     if (gravity != 100) out << "gravity " << gravity << '\n';
     if (!next.empty()) out << "next " << next << '\n';
+    if (!background.empty()) out << "background " << background << '\n';
+    if (!music.empty()) out << "music " << music << ' ' << musicVolume << '\n';
     if (hasGoal()) out << "goal " << goalX << ' ' << goalY << '\n';
     // unit <kind> <x> <y> <facing> <hp> <look, - for the normal picture> <text>
-    for (const Unit& u : units)
+    // stats <property> <value> ... : changed properties of the unit above
+    for (const Unit& u : units) {
         out << "unit " << kindNames[int(u.kind)] << ' ' << u.x << ' ' << u.y << ' ' << u.facing << ' ' << u.hp
             << ' ' << (u.look.empty() ? "-" : u.look) << (u.text.empty() ? "" : " ") << u.text << '\n';
+        std::ostringstream changed;
+        for (const UnitField& f : unitFields) if (u.*f.value >= 0) changed << ' ' << f.key << ' ' << u.*f.value;
+        if (!changed.str().empty()) out << "stats" << changed.str() << '\n';
+    }
     return writeTextFile(path, out.str()) ? "" : "Could not write " + path;
 }
 
@@ -290,6 +311,28 @@ std::string Level::load(const std::string& path) {
         }
         if (word == "next") {
             if (!next.next.empty() || !(in >> next.next) || !validId(next.next)) return next.id + ": bad next line";
+            continue;
+        }
+        if (word == "background") {
+            if (!next.background.empty() || !(in >> next.background) || !validBackground(next.background)) return next.id + ": bad background line";
+            continue;
+        }
+        if (word == "music") {
+            if (!next.music.empty() || !(in >> next.music >> next.musicVolume) || !validId(next.music) || next.musicVolume < 0 || next.musicVolume > 100)
+                return next.id + ": bad music line";
+            continue;
+        }
+        if (word == "stats") {
+            std::string line, key;
+            std::getline(in, line);
+            std::istringstream values(line);
+            if (next.units.empty() || next.units.back().kind == UnitKind::Npc) return next.id + ": bad stats line";
+            while (values >> key) {
+                float value = 0;
+                const auto f = std::find_if(unitFields.begin(), unitFields.end(), [&](const UnitField& field) { return key == field.key; });
+                if (f == unitFields.end() || !(values >> value) || !(value >= f->low && value <= f->high)) return next.id + ": bad stats line";
+                next.units.back().*f->value = value;
+            }
             continue;
         }
         Unit u;
@@ -371,11 +414,12 @@ float approachSpeed(float speed, float wanted, float friction, float dt) {
     return speed < wanted ? std::min(speed + change, wanted) : std::max(speed - change, wanted);
 }
 
-void bounceBody(const Level& level, const TileSet& set, Body& body) {
+bool bounceBody(const Level& level, const TileSet& set, Body& body) {
     const float height = groundPhysics(level, set, body).bounce*TileSize;
-    if (height <= 0) return;
+    if (height <= 0) return false;
     body.verticalSpeed = -std::sqrt(2*BodyGravity*height);
     body.grounded = false;
+    return true;
 }
 
 void moveBody(const Level& level, const TileSet& set, Body& body, float dx, float dy, bool dropDown) {

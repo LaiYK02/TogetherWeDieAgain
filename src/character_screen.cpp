@@ -1,5 +1,6 @@
 // Character screen. See character_screen.h.
 #include "character_screen.h"
+#include "hero_select.h"
 #include "raygui.h"
 #include <algorithm>
 #include <cmath>
@@ -29,8 +30,19 @@ void propertySlider(Rectangle area, const char* label, float& value, float low, 
 static std::string& lastHero() { static std::string id; return id; }
 static std::string& lastImported() { static std::string id; return id; }
 
+// A hero newly chosen on the select screen is also the one to test with
+static void takeSelectedHero() {
+    static std::string taken;
+    const char* choice = lastHeroChoice();
+    if (!choice || taken == choice) return;
+    taken = choice;
+    const std::vector<std::string> heroes = playableHeroes();
+    if (std::find(heroes.begin(), heroes.end(), taken) != heroes.end()) lastHero() = taken;
+}
+
 CharacterScreen::CharacterScreen() {
     names = listCharacters();
+    takeSelectedHero();
     if (!lastHero().empty()) openHero(lastHero());
     else if (std::find(names.begin(), names.end(), lastImported()) != names.end()) open(lastImported());
     else if (!names.empty()) open(names[0]);
@@ -48,7 +60,7 @@ void CharacterScreen::open(const std::string& id) {
     const std::string error = current.load(id);
     saved = current.stats;
     time = 0;
-    say(error.empty() ? "Play test uses " + id : error, !error.empty());
+    say(error.empty() ? "Play test uses " + id + " (imported: attack only, no Q E R F skills)" : error, !error.empty());
 }
 
 void CharacterScreen::openHero(const std::string& id) {
@@ -178,7 +190,7 @@ CharacterScreen::Result CharacterScreen::frame(float dt) {
     for (int i = 0; i < count; i++) {
         const bool isHero = i < heroCount;
         const std::string& id = isHero ? heroes[i] : names[i - heroCount];
-        list += (i ? ";" : "") + (isHero ? heroLabel(id) : id);
+        list += (i ? ";" : "") + (isHero ? heroLabel(id) : id + " (no skills)");
         if (id == (isHero ? heroId : current.id)) now = i;
     }
     int picked = now;

@@ -40,7 +40,7 @@ class HeroPlay final : public LevelPlay, Terrain, Defender {
     bool inView(size_t enemy) const override { return CheckCollisionPointRec(units.enemyPosition(enemy), view()); }
     Rectangle view() const override;
     float enemyY(size_t enemy) const override { return units.enemyPosition(enemy).y; }
-    bool canHit(Vector2 from, size_t enemy, float height) const override { return units.reachable(from, enemy, height); }
+    bool canHit(Vector2 from, size_t enemy, float height) const override ;
     float previousX(float) const override { return before.x; }
     float previousY(float) const override { return before.y; }
     bool caughtOnEdge() const override { return body.grounded; }

@@ -1,5 +1,6 @@
 // Enemies and NPCs. See units.h.
 #include "units.h"
+#include "audio.h"
 #include "play_test.h"      // drawDummy
 #include "rlgl.h"
 #include <algorithm>
@@ -8,10 +9,9 @@
 const char* const unitNames[] = {"swordsman", "archer", "npc"};
 
 namespace {
-// The same numbers as the enemies of main.cpp
-constexpr float SwordSight = 155, BowSight = 218, SightHeight = 50, WalkSpeed = 40, SwordStop = 26, SwordReach = 33;
-constexpr float SwordWindup = .34f, BowWindup = .55f, SwordCooldown = .88f, BowCooldown = 1.35f;
-constexpr float SwordDamage = 12, ArrowDamage = 8, ArrowSpeed = 170;
+// The same numbers as the enemies of main.cpp. What can be changed in the editor is in unitFields (level.cpp).
+constexpr float SightHeight = 50, SwordStop = 26, SwordReach = 33, BowReach = 19;
+constexpr float SwordWindup = .34f, BowWindup = .55f, ArrowSpeed = 170;
 constexpr float KnockSpeed = 160, KnockDrag = 10, SpikePause = .8f;     // SpikePause: the same as for the player
 constexpr float Recover = .25f, HurtTime = .3f, FadeTime = .35f, NumberTime = .8f, TalkDistance = 60;
 
@@ -116,13 +116,18 @@ int UnitWorld::enemiesLeft() const {
     return int(std::count_if(actors.begin(), actors.end(), [](const Actor& a) { return a.unit.kind != UnitKind::Npc && a.deadAge < 0; }));
 }
 
-float UnitWorld::advanceEffect(Actor& a, float dt) {      // Like updateEnemies() in main.cpp
+float UnitWorld::advanceEffect(Actor& a, float dt, bool stopped) {      // Like updateEnemies() in main.cpp
     EnemyEffect& e = a.effect;
     if (e.remaining <= 0) return dt;
     const float step = dt - std::min(dt, e.remaining)*(1 - e.speed);
     e.remaining -= dt;
     while (e.ticksLeft > 0 && e.remaining <= (e.ticksLeft - 1)*e.tickInterval + .00001f) {
         const int loss = std::min(int(std::ceil(a.hp)), e.tickDamage);
+        if (stopped) {
+            a.stored = std::min(int(std::ceil(a.hp)), a.stored + loss);
+            --e.ticksLeft;
+            continue;
+        }
         a.hp -= loss;
         const int side = --e.ticksLeft%2 ? 1 : -1;
         numbers.push_back({{a.body.position.x + side*10, a.body.position.y - 20}, loss, 0});
@@ -135,9 +140,9 @@ float UnitWorld::advanceEffect(Actor& a, float dt) {      // Like updateEnemies(
 }
 float UnitWorld::updateEnemy(Actor& a, size_t index, float dt, Vector2 player, bool playerAlive, bool dodging, Defender* defender) {
     const bool archer = a.unit.kind == UnitKind::Archer;
-    const float windup = windupOf(a.unit), dx = player.x - a.body.position.x, dy = player.y - a.body.position.y;
+    const float strength = unitStat(a.unit, &Unit::attack), windup = windupOf(a.unit), dx = player.x - a.body.position.x, dy = player.y - a.body.position.y;
     a.cooldown = std::max(0.f, a.cooldown - dt);
-    const bool sees = playerAlive && std::abs(dx) <= (archer ? BowSight : SwordSight) && std::abs(dy) <= SightHeight
+    const bool sees = playerAlive && std::abs(dx) <= unitStat(a.unit, &Unit::sight) && std::abs(dy) <= SightHeight
         && clearPath(level, set, a.body.position, player);
     if (a.attackAge >= windup) {            // The blow is over
         if ((a.attackAge += dt) >= windup + Recover) a.attackAge = -1;
@@ -150,20 +155,22 @@ float UnitWorld::updateEnemy(Actor& a, size_t index, float dt, Vector2 player, b
         GuardResult guard = GuardResult::Standard;
         const Vector2 hand{a.body.position.x, a.body.position.y + 5};
         if (!archer && defender)
-            guard = defender->intercept({index, false, hand, {hand.x + SwordReach*a.facing, hand.y}, {0, 0}, int(SwordDamage),
+            guard = defender->intercept({index, false, hand, {hand.x + SwordReach*a.facing, hand.y}, {0, 0}, int(strength),
                                          std::max(0.f, windup - a.attackAge)}, asEnemy(a));
         if (a.attackAge < windup && guard != GuardResult::Intercepted) return 0;
         a.attackAge = std::max(a.attackAge, windup);
-        a.cooldown = archer ? BowCooldown : SwordCooldown;
+        a.cooldown = unitStat(a.unit, &Unit::pause);
         if (!archer) {
             if (guard == GuardResult::Intercepted || std::abs(dx) > SwordReach || std::abs(dy) >= 20 || dodging) return 0;
-            if (!defender) return SwordDamage;
-            defender->hit(int(SwordDamage), guard, {player.x - 7*a.facing, std::max(player.y - 10, std::min(hand.y, player.y + 10))});
+            if (!defender) return strength;
+            defender->hit(int(strength), guard, {player.x - 7*a.facing, std::max(player.y - 10, std::min(hand.y, player.y + 10))});
             return 0;
         }
-        const Vector2 from{a.body.position.x + 8*a.facing, a.body.position.y + 5};      // Not further out: never inside a wall
+        Vector2 from{a.body.position.x + BowReach*a.facing, a.body.position.y + 5};
+        if (!clearPath(level, set, a.body.position, from)) from.x = a.body.position.x + 8*a.facing;     // Never inside a wall
         const float ax = player.x - from.x, ay = player.y - from.y, length = std::max(1.f, std::hypot(ax, ay));
-        arrows.push_back({from, {ax/length*ArrowSpeed, ay/length*ArrowSpeed}, index});
+        arrows.push_back({from, {ax/length*ArrowSpeed, ay/length*ArrowSpeed}, index, strength});
+        playSfx(Sfx::Arrow);
     } else if (!archer && std::abs(dx) > SwordStop) {
         a.moving = a.body.grounded && safeStep(level, set, a.body.position, a.facing);
     } else if (a.cooldown <= 0 && !dodging) a.attackAge = 0;
@@ -196,7 +203,7 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
         a.walk = a.moving ? a.walk + dt : 0;
         a.body.verticalSpeed += level.pull()*dt;
         if (a.body.grounded) a.ground = groundPhysics(level, set, a.body);
-        const float walk = a.moving && dt > 0 ? std::min(WalkSpeed*a.ground.speed/100, std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
+        const float walk = a.moving && dt > 0 ? std::min(unitStat(a.unit, &Unit::speed)*a.ground.speed/100, std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
         a.speed = approachSpeed(a.speed, a.facing*walk, a.ground.friction, dt);
         moveBody(level, set, a.body, (a.speed + a.push + (a.body.grounded ? a.ground.push : 0))*dt, a.body.verticalSpeed*dt, false);
         if (a.body.hitWall) a.speed = 0;
@@ -221,10 +228,10 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
         GuardResult guard = GuardResult::Standard;
         const Actor* source = enemy(arrow.source);
         if (!spent && playerAlive && defender && source)
-            guard = defender->intercept({arrow.source, true, from, arrow.position, arrow.velocity, int(ArrowDamage), 0}, asEnemy(*source));
+            guard = defender->intercept({arrow.source, true, from, arrow.position, arrow.velocity, int(arrow.damage), 0}, asEnemy(*source));
         if (guard == GuardResult::Intercepted) spent = true;
         else if (!spent && playerAlive && !dodging && CheckCollisionCircles(arrow.position, 2, player, 10)) {
-            if (defender) defender->hit(int(ArrowDamage), guard, arrow.position); else damage += ArrowDamage;
+            if (defender) defender->hit(int(arrow.damage), guard, arrow.position); else damage += arrow.damage;
             spent = true;
         }
         if (spent) arrow.velocity = {0, 0};
@@ -244,6 +251,7 @@ void UnitWorld::strike(Vector2 player, int facing, float range, float damage, in
             || !clearPath(level, set, player, p)) continue;
         a.lastSwing = swing;
         if (damage <= 0) continue;
+        playSfx(Sfx::Hit);
         a.hp = std::max(0.f, a.hp - damage);
         a.push = KnockSpeed*facing;
         a.hurtAge = 0;
@@ -282,6 +290,9 @@ std::vector<Enemy> UnitWorld::enemies() const {
     std::vector<Enemy> list;
     for (const Actor& a : actors) if (a.unit.kind != UnitKind::Npc) list.push_back(asEnemy(a));
     return list;
+}
+void UnitWorld::updateStopped(float dt) {
+    for (Actor& a : actors) if (a.unit.kind != UnitKind::Npc && a.deadAge < 0) advanceEffect(a, dt, true);
 }
 std::vector<UnitWorld::Hit> UnitWorld::releaseStored() {
     std::vector<Hit> hits;
@@ -328,6 +339,7 @@ std::vector<UnitWorld::Hit> UnitWorld::heroActed(const std::vector<Enemy>& befor
             if (dragged) a.body.verticalSpeed = 0;
         }
         if (damage <= 0) continue;
+        playSfx(Sfx::Hit);
         a.hp = float(old.hp - damage);
         a.hurtAge = 0;
         a.push = KnockSpeed*((a.body.position.x - playerX)*facing < -8 ? -facing : facing);     // Away from the player

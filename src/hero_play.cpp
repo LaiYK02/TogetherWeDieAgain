@@ -1,6 +1,8 @@
 // Coded heroes in levels from the editor. See hero_play.h.
 #include "hero_play.h"
+#include "audio.h"
 #include "rlgl.h"
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 
@@ -86,6 +88,14 @@ bool HeroPlay::hitsGround(Vector2 from, Vector2& to) const {
     }
     return false;
 }
+// Like on the pier, a jump does not take the enemies out of reach that stand level with the ground below
+bool HeroPlay::canHit(Vector2 from, size_t enemy, float height) const {
+    if (units.reachable(from, enemy, height)) return true;
+    if (body.grounded) return false;
+    const Vector2 ground{from.x, floorBelow(from) - BodyFeet};
+    return ground.y > from.y && ground.y < level.height*TileSize && units.reachable(from, enemy, 2*TileSize)
+        && units.reachable(ground, enemy, height);
+}
 Rectangle HeroPlay::view() const { return viewAt(player.position); }
 void HeroPlay::glide(Player& p) {
     body.position = before;
@@ -105,7 +115,11 @@ void HeroPlay::move(float dt) {
     before = body.position;
     const Vector2 pier{ViewWidth/2, standing ? PierY : PierY - 100};
     player.position = pier;
+    const bool wasDashing = player.dashTime > 0;
     heroMove(player, dt, hero->movementSettings());
+    if (standing && player.verticalSpeed < 0) playSfx(Sfx::Jump);
+    if (!wasDashing && player.dashTime > 0) playSfx(Sfx::Dash);
+    if (player.attackPressed) playSfx(Sfx::Attack);
     float dx = player.position.x - pier.x, dy = player.position.y - pier.y;
     if (dt > 0) {
         if (standing && player.verticalSpeed == 0) {        // Nothing holds it up when the tile ends
@@ -156,6 +170,7 @@ void HeroPlay::hit(int damage, GuardResult guard, Vector2 contact) {
     if (done) return;
     const int had = player.hp;
     heroHurt(player, hero->incomingDamage(damage), guard == GuardResult::Standard);
+    if (player.hp < had) playSfx(player.hp > 0 ? Sfx::Hurt : Sfx::Death);
     if (player.hp < had) effects.shake(hero->onHurt(contact));
 }
 void HeroPlay::step(float dt, float realTime) {
@@ -166,14 +181,18 @@ void HeroPlay::step(float dt, float realTime) {
         move(own);
         const std::vector<Enemy> old = units.enemies();
         std::vector<Enemy> now = old;
+        Cooldown skillsBefore[SkillCount];
+        std::copy(player.skills, player.skills + SkillCount, skillsBefore);
         hero->update(player, now, own);
+        for (int i = 0; i < SkillCount; i++)     // Used: it cools down now, or its slot flashes without a cooldown
+            if (skillsBefore[i].ready() && (!player.skills[i].ready() || (player.skills[i].readyAge == 0 && skillsBefore[i].readyAge != 0))) playSfx(Sfx::Skill);
         settle();
         heroSkills(player, own, realTime);
         for (const UnitWorld::Hit& hit : units.heroActed(old, now, player.position.x, player.facing, own, player.timeStop.remaining > 0)) {
             effects.add(player, hit.position, hit.damage);
             worldStep = 0;
         }
-        if (own > 0) { bounceBody(level, set, body); player.verticalSpeed = body.verticalSpeed; }
+        if (own > 0) { if (bounceBody(level, set, body)) playSfx(Sfx::Bounce); player.verticalSpeed = body.verticalSpeed; }
     } else {
         player.deadTime += dt;
         if (dt > 0) {
@@ -189,6 +208,7 @@ void HeroPlay::step(float dt, float realTime) {
         TimeStop& stop = player.timeStop;
         if (stop.remaining > 0) {
             stop.remaining -= worldStep;
+            units.updateStopped(worldStep);
             if (stop.remaining <= .000001) {
                 stop = {};
                 for (const UnitWorld::Hit& hit : units.releaseStored()) effects.add(player, hit.position, hit.damage);
@@ -199,7 +219,7 @@ void HeroPlay::step(float dt, float realTime) {
     }
     effects.update(worldStep);
     checkWon(dt, player.position, player.hp > 0);
-    if (body.position.y - BodyHead > level.height*TileSize) { falls++; respawn(false); }     // Fell out of the bottom
+    if (body.position.y - BodyHead > level.height*TileSize) { falls++; playSfx(Sfx::Death); respawn(false); }     // Fell out of the bottom
 }
 
 void HeroPlay::update(float dt) {
@@ -211,10 +231,11 @@ void HeroPlay::update(float dt) {
 void HeroPlay::draw(int screenWidth, int screenHeight) {
     const float scale = std::min(screenWidth/ViewWidth, screenHeight/ViewHeight);
     const Rectangle seen = view();
-    drawSky({0, 0, float(screenWidth), float(screenHeight)});
+    drawBackground(screenWidth, screenHeight, seen);
     BeginMode2D(effects.camera(player, {seen.x, seen.y}, hero->useParryCamera()));
         drawWorld(seen, player.timeStop.remaining > 0 ? &player.timeStop : nullptr);
-        if (body.grounded) DrawEllipse(int(player.position.x), int(player.position.y + BodyFeet) - 1, 8, 2, Fade(GetColor(0x735957ff), player.shadow));
+        const float floor = body.grounded ? player.position.y + BodyFeet : floorBelow(player.position);
+        if (floor < level.height*TileSize) DrawEllipse(int(player.position.x), int(floor) - 1, 8, 2, Fade(GetColor(0x735957ff), player.shadow));
         hero->draw(player);
         effects.draw();
     EndMode2D();
@@ -227,7 +248,7 @@ void HeroPlay::draw(int screenWidth, int screenHeight) {
     DrawText(TextFormat("Deaths %d", falls), 450, 31, 20, RAYWHITE);
     drawStatus(580);
     drawClear(screenWidth);
-    const char* hint = TextFormat("A D move | W / Space jump | S drop | Shift dash | LMB attack | RMB block | Q E R F skills | T restart | %s",
+    const char* hint = TextFormat("A D move | W / Space jump | S drop | Shift dash | LMB attack | RMB block | Q E R F skills | T restart | M sound | %s",
                                   testing ? "F5 or Esc back to editor" : "Esc choose a level");
     DrawRectangle(0, screenHeight - 34, screenWidth, 34, Fade(BLACK, .45f));
     DrawText(hint, 24, screenHeight - 27, 20, RAYWHITE);

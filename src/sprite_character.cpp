@@ -94,7 +94,7 @@ std::string importCharacter(const std::string& picture, std::string& newId) {
     if (!stats.frames[RowIdle]) return "Row 1 (idle) is empty. Is the background transparent and row 1 filled?";
 
     std::string id;
-    const std::string error = copyPicture(picture, std::string(GetApplicationDirectory()) + "resources/characters", id);
+    const std::string error = copyFile(picture, std::string(GetApplicationDirectory()) + "resources/characters", id);
     if (!error.empty()) return error;
     newId = id;
     return saveStats(stats, characterPath(id, ".txt"));

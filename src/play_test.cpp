@@ -1,5 +1,6 @@
 // Play test of a level. See play_test.h.
 #include "play_test.h"
+#include "audio.h"
 #include "character.h"      // MovementSettings: the same running and dashing speed as the heroes
 #include "rlgl.h"
 #include <algorithm>
@@ -9,10 +10,6 @@ namespace {
 constexpr float FastFall = 1000/BodyGravity;     // Holding S, same as movePlayer() in main.cpp
 constexpr float ViewWidth = 640, ViewHeight = 360;
 constexpr float SafeTime = .8f;
-}
-
-void drawSky(Rectangle area) {
-    DrawRectangleGradientV(int(area.x), int(area.y), int(area.width), int(area.height), GetColor(0x696d99ff), GetColor(0xffcaa1ff));
 }
 
 void drawGoal(Vector2 p, float time) {
@@ -38,11 +35,19 @@ void drawDummy(Vector2 p, int facing, float walk, bool airborne, Color tint) {
 }
 
 LevelPlay::LevelPlay(const Level& l, const TileSet& s, UnitArt& art, bool test)
-    : level(l), set(s), units(l, s, art), testing(test), hasEnemies(units.enemiesLeft() > 0) {}
+    : level(l), set(s), units(l, s, art), testing(test), hasEnemies(units.enemiesLeft() > 0) {
+    background.load(level.background);
+    startMusic(this, level.music, level.musicVolume);
+}
+LevelPlay::~LevelPlay() { stopMusic(this); }
+void LevelPlay::drawBackground(int width, int height, Rectangle view) const {
+    background.draw({0, 0, float(width), float(height)}, view.x/std::max(1.f, level.width*TileSize - view.width));
+}
 void LevelPlay::checkWon(float dt, Vector2 player, bool alive) {
     if (done) return;
     clock += dt;
     done = level.hasGoal() ? alive && touchesGoal(level, player) : hasEnemies && units.enemiesLeft() == 0;
+    if (done) playSfx(Sfx::Clear);
 }
 Rectangle LevelPlay::viewAt(Vector2 player) const {
     return {std::max(0.f, std::min(player.x - ViewWidth/2, level.width*TileSize - ViewWidth)),
@@ -102,6 +107,7 @@ void PlayTest::hurt(float damage) {
     hp = std::max(0.f, hp - damage);
     safeTime = SafeTime;
     actionTime = -1;
+    playSfx(hp > 0 ? Sfx::Hurt : Sfx::Death);
     if (hp > 0) hurtTime = 0; else { deadTime = 0; dashTime = 0; hurtTime = -1; }
 }
 
@@ -120,10 +126,12 @@ void PlayTest::update(float dt) {
 
     const int direction = alive ? int(IsKeyDown(KEY_D)) - int(IsKeyDown(KEY_A)) : 0;
     if (dashTime <= 0 && direction && actionTime < 0) facing = direction;
-    if (alive && IsKeyPressed(KEY_LEFT_SHIFT) && dashTime <= 0) dashTime = movement.dashDuration;
-    if (alive && body.grounded && (IsKeyPressed(KEY_W) || IsKeyPressed(KEY_SPACE)))
+    if (alive && IsKeyPressed(KEY_LEFT_SHIFT) && dashTime <= 0) { dashTime = movement.dashDuration; playSfx(Sfx::Dash); }
+    if (alive && body.grounded && (IsKeyPressed(KEY_W) || IsKeyPressed(KEY_SPACE))) {
         body.verticalSpeed = -std::sqrt(2*BodyGravity*stats.jumpHeight*TileSize);
-    if (alive && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && actionTime < 0) { actionTime = 0; hurtTime = -1; swing++; }
+        playSfx(Sfx::Jump);
+    }
+    if (alive && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && actionTime < 0) { actionTime = 0; hurtTime = -1; swing++; playSfx(Sfx::Attack); }
     const bool dropDown = alive && body.grounded && IsKeyPressed(KEY_S);
     body.verticalSpeed += level.pull()*(alive && IsKeyDown(KEY_S) ? FastFall : 1)*dt;
     if (body.grounded) ground = groundPhysics(level, set, body);
@@ -136,13 +144,13 @@ void PlayTest::update(float dt) {
     walkTime = moving ? walkTime + dt : 0;
     moveBody(level, set, body, step*dt, body.verticalSpeed*dt, dropDown);
     if (body.hitWall) speed = 0;
-    bounceBody(level, set, body);
+    if (bounceBody(level, set, body)) playSfx(Sfx::Bounce);
 
     if (striking()) units.strike(body.position, facing, stats.attackRange, stats.attackDamage, swing);
     hurt(units.update(dt, body.position, alive, dashTime > 0));
     checkWon(dt, body.position, deadTime < 0);
     hurt(hazardDamage(level, set, body.position));
-    if (body.position.y - BodyHead > level.height*TileSize) { falls++; respawn(); }     // Fell out of the bottom
+    if (body.position.y - BodyHead > level.height*TileSize) { falls++; playSfx(Sfx::Death); respawn(); }     // Fell out of the bottom
 }
 
 void PlayTest::draw(int screenWidth, int screenHeight) {
@@ -153,7 +161,7 @@ void PlayTest::draw(int screenWidth, int screenHeight) {
     Camera2D camera{};
     camera.target = {left, top};
     camera.zoom = zoom;
-    drawSky({0, 0, float(screenWidth), float(screenHeight)});
+    drawBackground(screenWidth, screenHeight, view);
     BeginMode2D(camera);
         drawWorld({left, top, ViewWidth, ViewHeight});
         const Vector2 p = body.position;
@@ -182,8 +190,8 @@ void PlayTest::draw(int screenWidth, int screenHeight) {
     DrawRectangle(28, 28, int(292*hp/stats.hp), 26, GetColor(0xe08a78ff));
     DrawText(TextFormat("HP %.0f / %.0f   Deaths %d", hp, stats.hp, falls), 36, 31, 20, RAYWHITE);
     drawClear(screenWidth);
-    const char* hint = testing ? "A D move | W / Space jump | S drop | Shift dash | LMB attack | T restart | F5 or Esc back to editor"
-                               : "A D move | W / Space jump | S drop | Shift dash | LMB attack | T restart | Esc choose a level";
+    const char* hint = testing ? "A D move | W / Space jump | S drop | Shift dash | LMB attack | T restart | M sound | F5 or Esc back to editor"
+                               : "A D move | W / Space jump | S drop | Shift dash | LMB attack | T restart | M sound | Esc choose a level";
     DrawRectangle(0, screenHeight - 44, screenWidth, 44, Fade(BLACK, .45f));
     DrawText(hint, 24, screenHeight - 33, 22, RAYWHITE);
 }

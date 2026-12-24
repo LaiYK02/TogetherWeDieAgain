@@ -49,7 +49,7 @@ class UnitWorld {
         float forcedTime = 0;           // A skill moves it
         int stored = 0;                 // Damage taken while time stands still
     };
-    struct Arrow { Vector2 position, velocity; size_t source; };
+    struct Arrow { Vector2 position, velocity; size_t source; float damage; };
     struct Number { Vector2 position; int value; float age; };
     const Level& level;
     const TileSet& set;
@@ -60,7 +60,7 @@ class UnitWorld {
     std::vector<Number> numbers;
     static Enemy asEnemy(const Actor& a);
     float updateEnemy(Actor& a, size_t index, float dt, Vector2 player, bool playerAlive, bool dodging, Defender* defender);
-    float advanceEffect(Actor& a, float dt);    // Returns the time that passes for this enemy
+    float advanceEffect(Actor& a, float dt, bool stopped = false);  // Returns the time that passes for this enemy
     void drawActor(const Actor& a, const TimeStop* stop, Vector2 view);
 public:
     UnitWorld(const Level& level, const TileSet& set, UnitArt& art);
@@ -74,6 +74,7 @@ public:
     struct Hit { Vector2 position; int damage; };
     std::vector<Enemy> enemies() const;
     std::vector<Hit> heroActed(const std::vector<Enemy>& before, const std::vector<Enemy>& after, float playerX, int facing, float dt, bool timeStopped);
+    void updateStopped(float dt);           // While time stands still only effects go on; their damage waits
     std::vector<Hit> releaseStored();       // Time goes on: all damage of the time stop at once
     Vector2 enemyPosition(size_t enemy) const;
     bool reachable(Vector2 from, size_t enemy, float height) const;     // Not too high or low, no wall between

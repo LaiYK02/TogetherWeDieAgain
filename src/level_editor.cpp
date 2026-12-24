@@ -1,6 +1,8 @@
 // Level editor: paint tiles, place the player start, the goal and enemies, save, play test with F5. See level_editor.h.
 // Levels are saved to levels/<id>.txt. To add a tile set, drop its .png on the window.
 #include "level_editor.h"
+#include "audio.h"
+#include "background.h"
 #include "character_screen.h"
 #include "level.h"
 #include "play_test.h"
@@ -29,7 +31,8 @@ struct UndoStep {
 class Editor {
     Level level;
     TileSet set;
-    std::vector<UndoStep> undo;
+    std::vector<UndoStep> undo, redo;
+    Background background;
     TileSet oldProperties;              // Before the change that is being made (no picture)
     std::vector<std::string> levels;
     std::unique_ptr<LevelPlay> play;
@@ -50,6 +53,7 @@ class Editor {
     int tile = 0, tool = Paint, scroll = 0, nextScroll = 0;
     int lastX = 0, lastY = 0;           // Last tile of the stroke
     float zoom = 1.2f;
+    Vector2 pressedAt{};                // Where the left button went down
     Vector2 view{};                     // Game position at the top left of the map area
 
     void say(const std::string& text, bool error = false) { status = text; bad = error; }
@@ -60,7 +64,8 @@ class Editor {
         say("Unsaved changes! Do it again to throw them away, or save first.", true);
         return false;
     }
-    void addUndo(UndoStep step) {
+    void addUndo(UndoStep step) {       // Something is about to change
+        redo.clear();
         undo.push_back(std::move(step));
         if (undo.size() > MaxUndo) undo.erase(undo.begin());
     }
@@ -77,7 +82,7 @@ class Editor {
         std::snprintf(idText, sizeof(idText), "%s", level.id.c_str());
         idEdit = false; stroke = false; dirty = false;
         select(-1);
-        undo.clear();
+        undo.clear(); redo.clear();
         zoom = std::max(1.f, std::min(mapArea.height/(level.height*TileSize), 2.f));    // Show the full height if it fits
         view = {0, level.height*TileSize - mapArea.height/zoom};
     }
@@ -166,19 +171,48 @@ class Editor {
         if (levels.empty()) create(); else open(levels[0]);
         say("Deleted " + id + ". The file is kept in levels/deleted.");
     }
+    // < name > : returns the choice after a click, or the old one
+    std::string chooser(float y, const char* label, const std::vector<std::string>& choices, const std::string& now, const std::string& shown) {
+        DrawText(label, 20, int(y) + 8, 20, RAYWHITE);
+        const int step = int(GuiButton({344, y, 36, 34}, ">")) - int(GuiButton({150, y, 36, 34}, "<"));
+        BeginScissorMode(188, int(y), 154, 34);
+            DrawText(shown.c_str(), 265 - std::min(75, MeasureText(shown.c_str(), 20)/2), int(y) + 8, 20, GetColor(0xffdb9fff));
+        EndScissorMode();
+        if (!step) return now;
+        const int count = int(choices.size()), at = int(std::find(choices.begin(), choices.end(), now) - choices.begin());
+        return at == count ? choices[0] : choices[(at + step + count)%count];
+    }
     void drawSettings() {
         const Color gold = GetColor(0xffdb9fff), quiet = GetColor(0xa5b9b4ff);
         if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) changing = false;
         DrawText("LEVEL SETTINGS", 20, 92, 22, gold);
         float gravity = float(level.gravity);
-        propertySlider({20, 130, 390, 32}, "Gravity %", gravity, MinGravity, MaxGravity, 10);
+        propertySlider({20, 126, 390, 32}, "Gravity %", gravity, MinGravity, MaxGravity, 10);
         if (int(gravity) != level.gravity) {
             if (!changing) { remember(); changing = true; }
             level.gravity = int(gravity);
         }
-        DrawText("For the player and all enemies.\nLess: jumps get higher.", 20, 172, 18, quiet);
+        const std::string sky = chooser(168, "Background", listBackgrounds(), level.background, backgroundLabel(level.background));
+        if (sky != level.background) {
+            remember();
+            level.background = sky;
+            const std::string& missing = background.load(sky);
+            say(missing.empty() ? "Background: " + backgroundLabel(sky) : missing, !missing.empty());
+        }
+        std::vector<std::string> songs = listMusic();
+        const bool lost = !level.music.empty() && std::find(songs.begin(), songs.end(), level.music) == songs.end();
+        songs.insert(songs.begin(), "");
+        const std::string song = chooser(210, "Music", songs, level.music, level.music.empty() ? "none" : lost ? level.music + " (missing)" : level.music);
+        if (song != level.music) { remember(); level.music = song; say(song.empty() ? "No music" : "Music: " + song + ". F5 plays it."); }
+        float volume = float(level.musicVolume);
+        propertySlider({20, 252, 390, 32}, "Music volume", volume, 0, 100, 5);
+        if (int(volume) != level.musicVolume) {
+            if (!changing) { remember(); changing = true; }
+            level.musicVolume = int(volume);
+        }
+        DrawText("Drop a .png (background) or an\n.ogg .mp3 .wav (music) to import.", 20, 292, 18, quiet);
 
-        DrawText("NEXT LEVEL AFTER WINNING", 20, 236, 22, gold);
+        DrawText("NEXT LEVEL AFTER WINNING", 20, 344, 22, gold);
         std::vector<std::string> choices = {""};
         for (const std::string& id : levels) if (id != fileId) choices.push_back(id);
         if (std::find(choices.begin(), choices.end(), level.next) == choices.end()) choices.push_back(level.next);
@@ -190,14 +224,14 @@ class Editor {
             if (choices[i] == level.next) now = int(i);
         }
         int picked = now;
-        GuiListView({20, 268, 360, 220}, names.c_str(), &nextScroll, &picked);
+        GuiListView({20, 372, 360, 150}, names.c_str(), &nextScroll, &picked);
         if (picked != now && picked >= 0) { remember(); level.next = choices[picked]; }
 
-        DrawText("THIS LEVEL", 20, 512, 22, gold);
-        if (GuiButton({20, 544, 114, 44}, "Copy")) copyLevel();
-        if (GuiButton({143, 544, 114, 44}, "Rename")) renameLevel();
-        if (GuiButton({266, 544, 114, 44}, "Delete")) removeLevel();
-        DrawText("Rename: first type the new\nLevel ID at the top.", 20, 602, 18, quiet);
+        DrawText("THIS LEVEL", 20, 536, 22, gold);
+        if (GuiButton({20, 564, 114, 44}, "Copy")) copyLevel();
+        if (GuiButton({143, 564, 114, 44}, "Rename")) renameLevel();
+        if (GuiButton({266, 564, 114, 44}, "Delete")) removeLevel();
+        DrawText("Rename: first type the new\nLevel ID at the top.", 20, 618, 18, quiet);
     }
     void startPlay() {
         const std::string problem = levelProblem(level, set);
@@ -208,12 +242,18 @@ class Editor {
         if (!hero.empty()) play.reset(new HeroPlay(level, set, hero, art, true));
         else play.reset(new PlayTest(level, set, characters.chosen(), art, true));
     }
-    void stepBack() {
-        if (undo.empty()) { say("Nothing to undo"); return; }
-        const UndoStep step = undo.back(); undo.pop_back();
+    void stepBack() { travel(undo, redo, "undo", "Undone"); }
+    void stepForward() { travel(redo, undo, "redo", "Redone"); }
+    // Goes to the last state in from and keeps the present one in to
+    void travel(std::vector<UndoStep>& from, std::vector<UndoStep>& to, const std::string& verb, const std::string& past) {
+        if (from.empty()) { say("Nothing to " + verb); return; }
+        const UndoStep step = from.back(); from.pop_back();
+        to.push_back({level, nullptr});
         if (step.properties) {
+            to.back().properties = std::make_shared<TileSet>();
+            copyProperties(set, *to.back().properties);
             copyProperties(*step.properties, set);
-            if (set.saveProperties(tileSetPath(set.id, ".txt"))) say("Tile properties undone, tile set " + set.id + " saved");
+            if (set.saveProperties(tileSetPath(set.id, ".txt"))) say(past + ": tile properties, tile set " + set.id + " saved");
             else say("Could not save the tile properties", true);
             return;
         }
@@ -222,7 +262,7 @@ class Editor {
         select(-1);
         dirty = true;
         if (level.tileset != oldSet) set.load(level.tileset);
-        say("Undone");
+        say(past);
     }
     void nextTileSet(int step) {
         const std::vector<std::string> sets = listTileSets();   // Read again, so new pictures show up
@@ -238,6 +278,15 @@ class Editor {
         FilePathList files = LoadDroppedFiles();
         std::string id, imported, error;
         for (unsigned i = 0; i < files.count; i++) {
+            const bool music = isMusicFile(files.paths[i]);
+            if (music || tool == Settings) {        // Level settings are open: a picture is the background
+                const std::string wrong = music ? importMusic(files.paths[i], id) : importBackground(files.paths[i], id);
+                if (!wrong.empty()) { error = wrong; continue; }
+                remember();
+                (music ? level.music : level.background) = id;
+                say("Imported " + std::string(music ? "music " : "background ") + id + ". This level uses it now.");
+                continue;
+            }
             const std::string problem = importTileSet(files.paths[i], id);
             if (problem.empty()) imported = id; else error = problem;
         }
@@ -271,6 +320,7 @@ class Editor {
     }
     void editMap() {
         const Vector2 mouse = GetMousePosition();
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) pressedAt = mouse;
         const bool over = CheckCollisionPointRec(mouse, mapArea);
         if (over) {
             const float wheel = GetMouseWheelMove();
@@ -419,10 +469,23 @@ class Editor {
             propertySlider({20, 226, 390, 32}, "HP", hp, MinUnitHp, MaxUnitHp, 10);
             if (int(hp) != brush.hp) { brush.hp = int(hp); applyBrush(); }
         }
-        DrawText("Facing", 20, 282, 20, RAYWHITE);
-        if (GuiButton({140, 274, 240, 36}, brush.facing > 0 ? "Right #115#" : "#114# Left")) { brush.facing = -brush.facing; applyBrush(); }
-        DrawText("Picture", 20, 330, 20, RAYWHITE);
-        const int step = int(GuiButton({344, 322, 36, 36}, ">")) - int(GuiButton({140, 322, 36, 36}, "<"));
+        float y = 274;
+        if (!npc) {
+            y = 264;
+            for (const UnitField& f : unitFields) if (f.archer || brush.kind != UnitKind::Archer) {
+                const float old = unitStat(brush, f.value);
+                float value = old;
+                propertySlider({20, y, 390, 32}, f.label, value, f.low, f.high, f.step);
+                if (value != old) { brush.*f.value = value; applyBrush(); }
+                y += 38;
+            }
+            y += 6;
+        }
+        DrawText("Facing", 20, int(y) + 8, 20, RAYWHITE);
+        if (GuiButton({140, y, 240, 36}, brush.facing > 0 ? "Right #115#" : "#114# Left")) { brush.facing = -brush.facing; applyBrush(); }
+        y += 48;
+        DrawText("Picture", 20, int(y) + 8, 20, RAYWHITE);
+        const int step = int(GuiButton({344, y, 36, 36}, ">")) - int(GuiButton({140, y, 36, 36}, "<"));
         if (step) {                         // The normal picture, then all imported characters
             std::vector<std::string> looks = listCharacters();
             looks.insert(looks.begin(), "");
@@ -430,17 +493,17 @@ class Editor {
             brush.look = now == count ? "" : looks[(now + step + count)%count];
             applyBrush();
         }
-        BeginScissorMode(180, 322, 160, 36);
-            DrawText(brush.look.empty() ? "normal" : brush.look.c_str(), 186, 330, 20, GetColor(0xffdb9fff));
+        BeginScissorMode(180, int(y), 160, 36);
+            DrawText(brush.look.empty() ? "normal" : brush.look.c_str(), 186, int(y) + 8, 20, GetColor(0xffdb9fff));
         EndScissorMode();
         if (npc) {
             DrawText("Says when you are near:", 20, 374, 20, RAYWHITE);
-            DrawRectangleRec({20, 400, 360, 40}, RAYWHITE);
+            DrawRectangleRec({20, 400, 360, 40}, GetColor(0x141d27ff));
             if (GuiTextBox({20, 400, 360, 40}, unitText, int(sizeof(unitText)), textEdit)) textEdit = !textEdit;
             if (brush.text != unitText) { brush.text = unitText; applyBrush(); }
         }
-        if (selected >= 0 && GuiButton({20, 456, 360, 40}, "#143# Remove")) removeUnit(selected);
-        DrawText("Click: place or select | Drag: move\nRight click: remove", 20, 508, 18, GetColor(0xa5b9b4ff));
+        if (selected >= 0 && GuiButton({20, 566, 360, 40}, "#143# Remove")) removeUnit(selected);
+        DrawText("Click: place or select | Drag: move\nRight click: remove", 20, 622, 18, GetColor(0xa5b9b4ff));
     }
 
     void drawMap() {
@@ -452,7 +515,8 @@ class Editor {
         camera.zoom = zoom;
         const float w = level.width*TileSize, h = level.height*TileSize, line = 1/zoom;
         BeginMode2D(camera);
-            drawSky({0, 0, w, h});
+            background.load(level.background);
+            background.draw({0, 0, w, h}, .5f);
             drawTiles(level, set, {view.x, view.y, mapArea.width/zoom, mapArea.height/zoom});
             for (int x = 0; x <= level.width; x++) DrawLineEx({float(x*TileSize), 0}, {float(x*TileSize), h}, line, Fade(BLACK, .22f));
             for (int y = 0; y <= level.height; y++) DrawLineEx({0, float(y*TileSize)}, {w, float(y*TileSize)}, line, Fade(BLACK, .22f));
@@ -464,6 +528,12 @@ class Editor {
                 art.drawIdle(level.units[i], p, WHITE);
                 if (tool == Units) DrawRectangleLinesEx({p.x - TileSize/2.f, p.y - BodyHead, TileSize, BodyHead + BodyFeet}, 2*line,
                                                         i == selected ? GetColor(0xffcc55ff) : Fade(WHITE, .5f));
+            }
+            if (tool == Units && selected >= 0 && level.units[selected].kind != UnitKind::Npc) {    // How far it sees
+                const Unit& u = level.units[selected];
+                const Vector2 p = standOn(u.x, u.y);
+                const float sight = unitStat(u, &Unit::sight);
+                DrawRectangleLinesEx({p.x - sight, p.y - 50, 2*sight, 100}, 2*line, Fade(GetColor(0xffcc55ff), .8f));
             }
             const Vector2 start = level.startPosition();
             characters.drawChosen(start, level.startFacing);
@@ -483,6 +553,30 @@ class Editor {
         EndScissorMode();
     }
 
+    // Something can stand on this tile in how many levels, the one on screen included?
+    int levelsWithTile(int which) const {
+        int count = 0;
+        for (const std::string& id : levels) {
+            Level other;
+            if (id != fileId && other.load(levelPath(id)).empty() && other.tileset == set.id
+                && std::count(other.tiles.begin(), other.tiles.end(), which)) count++;
+        }
+        return count + (std::count(level.tiles.begin(), level.tiles.end(), which) ? 1 : 0);
+    }
+    void changeKind(TileKind next) {
+        const TileKind now = set.kinds[tile];
+        const bool ground = now == TileKind::Solid || now == TileKind::OneWay, stays = next == TileKind::Solid || next == TileKind::OneWay;
+        const int used = ground && !stays ? levelsWithTile(tile) : 0;
+        const std::string action = "kind " + std::to_string(tile) + " " + std::to_string(int(next));
+        if (used && asked != action) {          // Everybody would fall through the ground: ask first
+            asked = action;
+            say(TextFormat("%d level(s) use this tile as ground, all would fall through! Click again to do it. To remove tiles use Erase.", used), true);
+            return;
+        }
+        asked.clear();
+        set.kinds[tile] = next;
+        physicsChanged = true;
+    }
     void drawPalette() {
         DrawRectangleRec(palette, GetColor(0x56657aff));
         if (set.texture.id) DrawTexturePro(set.texture, {0, 0, float(set.texture.width), float(set.texture.height)}, palette, {0, 0}, 0, WHITE);
@@ -500,15 +594,13 @@ class Editor {
         // What the selected tile does. Belongs to the tile set, so it is the same in every level.
         if (!physicsChanged) copyProperties(set, oldProperties);
         int kind = int(set.kinds[tile]);
-        GuiToggleGroup({palette.x, 506, 88.5f, 38}, "Empty;Solid;One-way;Hazard", &kind);
+        GuiToggleGroup({palette.x, 506, 88.5f, 38}, "Decor;Solid;One-way;Hazard", &kind);
         for (int i = 1; i < 4; i++) DrawRectangleRec({palette.x + i*90.5f + 2, 537, 84, 5}, marks[i]);
-        if (kind != int(set.kinds[tile]) && kind >= 0) {
-            set.kinds[tile] = TileKind(kind);
-            physicsChanged = true;
-        }
+        // Not when the mouse only came from the map with the button held
+        if (kind != int(set.kinds[tile]) && kind >= 0 && CheckCollisionPointRec(pressedAt, {palette.x, 506, 360, 38})) changeKind(TileKind(kind));
         const bool hazard = set.kinds[tile] == TileKind::Hazard;
         float y = 556;
-        if (set.kinds[tile] == TileKind::Empty) DrawText("Only a picture: no collision", 20, 560, 18, GetColor(0xa5b9b4ff));
+        if (set.kinds[tile] == TileKind::Empty) DrawText("Decoration: no collision", 20, 560, 18, GetColor(0xa5b9b4ff));
         else for (const PhysicsField& f : physicsFields) if (f.hazard == hazard) {
             float& value = set.physics[tile].*f.value;
             const float old = value;
@@ -533,16 +625,17 @@ class Editor {
         bool back = GuiButton({20, 16, 110, 44}, "#118# Back") && sure("back");
         DrawText("Level ID", 160, 28, 22, RAYWHITE);
         const std::string oldId = idText;
-        DrawRectangleRec({264, 16, 330, 44}, RAYWHITE);
+        DrawRectangleRec({264, 16, 330, 44}, GetColor(0x141d27ff));
         if (GuiTextBox({264, 16, 330, 44}, idText, int(sizeof(idText)), idEdit)) idEdit = !idEdit;
         if (oldId != idText) dirty = true;
         if (GuiButton({610, 16, 130, 44}, "#2# Save")) save();
         if (GuiButton({750, 16, 120, 44}, "#8# New") && sure("new")) create();
-        if (GuiButton({880, 16, 130, 44}, "#56# Undo")) stepBack();
+        if (GuiButton({880, 16, 100, 44}, "#56# Undo")) stepBack();
+        if (GuiButton({985, 16, 100, 44}, "#57# Redo")) stepForward();
         if (GuiButton({1400, 16, 220, 44}, "#149# Characters")) { idEdit = false; textEdit = false; onCharacters = true; characters.enter(); }
         if (GuiButton({1640, 16, 260, 44}, "#131# Play test (F5)")) startPlay();
 
-        if (GuiButton({1030, 16, 220, 44}, "#142# Level settings")) { select(-1); tool = tool == Settings ? Paint : Settings; }
+        if (GuiButton({1095, 16, 220, 44}, "#142# Level settings")) { select(-1); tool = tool == Settings ? Paint : Settings; }
         if (tool == Settings) drawSettings();
         else if (tool == Units) drawUnitPanel();
         else {
@@ -577,8 +670,9 @@ class Editor {
         if (!levels.empty()) GuiListView({20, 836, 360, 188}, names.c_str(), &scroll, &picked);
         if (picked != current && picked >= 0 && sure("open " + levels[picked])) open(levels[picked]);
 
-        const char* hint = "LMB use tool | RMB erase | Wheel zoom | WASD or middle drag to move | Ctrl+S save | Ctrl+Z undo | F11 window";
-        DrawText(hint, ScreenW - 20 - MeasureText(hint, 20), ScreenH - 32, 20, GetColor(0xa5b9b4ff));
+        const char* hint = "LMB use tool | RMB erase | Wheel zoom | WASD or middle drag to move | Ctrl+S save | Ctrl+Z undo | Ctrl+Y redo | F11 window";
+        if (MeasureText(status.c_str(), 20) + MeasureText(hint, 20) < ScreenW - 80)      // A long message hides the hint
+            DrawText(hint, ScreenW - 20 - MeasureText(hint, 20), ScreenH - 32, 20, GetColor(0xa5b9b4ff));
         DrawText(TextFormat("%s%s", dirty ? "* " : "", status.c_str()), 20, ScreenH - 32, 20, bad ? GetColor(0xff9a8aff) : RAYWHITE);
         return back;
     }
@@ -600,6 +694,7 @@ public:
     bool frame(float dt) {
         if (IsKeyPressed(KEY_F5)) { if (play) play.reset(); else startPlay(); }
         else if (play && IsKeyPressed(KEY_ESCAPE)) play.reset();
+        if (play && IsKeyPressed(KEY_M)) toggleMute();
         if (play) {
             play->update(dt);
             play->draw(ScreenW, ScreenH);
@@ -616,6 +711,7 @@ public:
         if (IsKeyDown(KEY_LEFT_CONTROL)) {
             if (IsKeyPressed(KEY_S)) save();
             if (IsKeyPressed(KEY_Z) && !stroke) stepBack();
+            if (IsKeyPressed(KEY_Y) && !stroke) stepForward();
         }
         editMap();
         ClearBackground(GetColor(0x1c2835ff));

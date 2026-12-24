@@ -1,5 +1,6 @@
 // Shared loop of the level editor and the level select screen. See screen.h.
 #include "screen.h"
+#include "audio.h"
 #include "raygui.h"
 #include "rlgl.h"
 #include <algorithm>
@@ -17,11 +18,29 @@ void switchWindowSize() {
 }
 }
 
+namespace {
+struct ThemeColor { int property; unsigned color; };
+const ThemeColor themeColors[] = {
+    {BORDER_COLOR_NORMAL,   0x56657aff}, {BASE_COLOR_NORMAL,   0x34465aff}, {TEXT_COLOR_NORMAL,   0xe8eef2ff},
+    {BORDER_COLOR_FOCUSED,  0xffdb9fff}, {BASE_COLOR_FOCUSED,  0x4a6079ff}, {TEXT_COLOR_FOCUSED,  0xffffffff},
+    {BORDER_COLOR_PRESSED,  0xffcc55ff}, {BASE_COLOR_PRESSED,  0x8a6a3aff}, {TEXT_COLOR_PRESSED,  0xfff3d6ff},
+    {BORDER_COLOR_DISABLED, 0x3a4654ff}, {BASE_COLOR_DISABLED, 0x26323eff}, {TEXT_COLOR_DISABLED, 0x6d7a88ff},
+    {LINE_COLOR, 0x56657aff}, {BACKGROUND_COLOR, 0x141d27ff}};
+}
+GuiTheme::GuiTheme() {
+    for (const ThemeColor& c : themeColors) { old.push_back(GuiGetStyle(DEFAULT, c.property)); GuiSetStyle(DEFAULT, c.property, int(c.color)); }
+}
+GuiTheme::~GuiTheme() {
+    int i = 0;
+    for (const ThemeColor& c : themeColors) GuiSetStyle(DEFAULT, c.property, old[i++]);
+}
+
 bool runScreen(const std::function<bool(float dt)>& frame, const std::function<bool()>& mayClose) {
     constexpr int ScreenW = 1920, ScreenH = 1080;
     RenderTexture2D canvas = LoadRenderTexture(ScreenW, ScreenH);
     SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
     const int oldTextSize = GuiGetStyle(DEFAULT, TEXT_SIZE), oldSpacing = GuiGetStyle(DEFAULT, TEXT_SPACING);
+    const GuiTheme theme;
     GuiSetStyle(DEFAULT, TEXT_SIZE, 20);
     GuiSetStyle(DEFAULT, TEXT_SPACING, 2);
     SetExitKey(KEY_NULL);
@@ -29,6 +48,7 @@ bool runScreen(const std::function<bool(float dt)>& frame, const std::function<b
     bool closed = false;
     for (bool done = false; !done;) {
         if (WindowShouldClose() && mayClose()) { closed = true; break; }
+        updateAudio();
         if (IsKeyPressed(KEY_F11)) switchWindowSize();
         // Map the mouse back onto the canvas, so buttons are clicked where they are drawn
         const float scale = std::min(GetScreenWidth()/float(ScreenW), GetScreenHeight()/float(ScreenH));

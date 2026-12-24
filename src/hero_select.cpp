@@ -3,6 +3,7 @@
 
 #include "hero_select.h"
 #include "character.h"
+#include "screen.h"
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -45,10 +46,10 @@ bool registered(const char* id) {
 }
 
 // Card i, its preview window, its name button and its role line, on the 1920x1080 canvas
-Rectangle cardRect(int i)    { return {100.f + i*440, 190, 400, 650}; }
-Rectangle previewRect(int i) { Rectangle c = cardRect(i); return {c.x + 12, c.y + 12, c.width - 24, 470}; }
-Rectangle nameRect(int i)    { Rectangle c = cardRect(i); return {c.x + 12, c.y + 500, c.width - 24, 64}; }
-Rectangle roleRect(int i)    { Rectangle c = cardRect(i); return {c.x + 12, c.y + 576, c.width - 24, 50}; }
+Rectangle cardRect(int i)    { return {100.f + i*440, 170, 400, 630}; }
+Rectangle previewRect(int i) { Rectangle c = cardRect(i); return {c.x + 12, c.y + 12, c.width - 24, 455}; }
+Rectangle nameRect(int i)    { Rectangle c = cardRect(i); return {c.x + 12, c.y + 482, c.width - 24, 64}; }
+Rectangle roleRect(int i)    { Rectangle c = cardRect(i); return {c.x + 12, c.y + 558, c.width - 24, 50}; }
 
 void drawPreview(const HeroCard& card, Texture2D sheet, Rectangle area, float time, bool selected) {
     DrawRectangleGradientV((int)area.x, (int)area.y, (int)area.width, (int)area.height,
@@ -71,12 +72,29 @@ void drawPreview(const HeroCard& card, Texture2D sheet, Rectangle area, float ti
         DrawTexturePro(sheet, src, dst, {0, 0}, 0, selected ? WHITE : Color{120, 120, 140, 255});
     EndScissorMode();
 }
+// What to do with the hero: a big button with a line of text under it. True when clicked.
+bool modeButton(int i, const char* label, const char* text, bool main) {
+    const Rectangle area = {100.f + i*580, 840, 560, 90};
+    const int base = GuiGetStyle(BUTTON, BASE_COLOR_NORMAL), border = GuiGetStyle(BUTTON, BORDER_COLOR_NORMAL);
+    if (main) {
+        GuiSetStyle(BUTTON, BASE_COLOR_NORMAL, 0x9a6a2eff);
+        GuiSetStyle(BUTTON, BORDER_COLOR_NORMAL, int(0xffcc55ff));
+    }
+    const bool clicked = GuiButton(area, label);
+    GuiSetStyle(BUTTON, BASE_COLOR_NORMAL, base);
+    GuiSetStyle(BUTTON, BORDER_COLOR_NORMAL, border);
+    DrawText(text, int(area.x + (area.width - MeasureText(text, 22))/2), 944, 22, GetColor(0xa5b9b4ff));
+    return clicked;
+}
+const char* lastChoice = nullptr;
 } // namespace
 
+const char* lastHeroChoice() { return lastChoice; }
 const char* const LevelEditorChoice = "level_editor";
 const char* const MyLevelsChoice = "my_levels";
 
 const char* selectHero(const char* preselected) {
+    if (lastChoice) preselected = lastChoice;
     Texture2D sheets[CardCount];
     bool available[CardCount];
     int selected = -1;
@@ -97,6 +115,7 @@ const char* selectHero(const char* preselected) {
     // Bigger raygui text for a 1080p screen; the old values are put back at the end
     const int oldTextSize = GuiGetStyle(DEFAULT, TEXT_SIZE), oldSpacing = GuiGetStyle(DEFAULT, TEXT_SPACING);
     const int oldLabelAlign = GuiGetStyle(LABEL, TEXT_ALIGNMENT);
+    const GuiTheme theme;
     GuiSetStyle(DEFAULT, TEXT_SIZE, 30);
     GuiSetStyle(DEFAULT, TEXT_SPACING, 3);
 
@@ -112,7 +131,8 @@ const char* selectHero(const char* preselected) {
         SetMouseOffset(-(int)offsetX, -(int)offsetY);
         SetMouseScale(1/scale, 1/scale);
 
-        // Keyboard: 1-4 pick a card, Left / Right (or A / D) move between cards, Enter starts
+        // Keyboard: 1-4 pick a card, Left / Right (or A / D) move between cards, Enter plays levels,
+        // P practices, E edits
         for (int i = 0; i < CardCount; i++) if (IsKeyPressed(KEY_ONE + i) && available[i]) selected = i;
         int step = (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) - (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A));
         if (step != 0) {
@@ -120,12 +140,12 @@ const char* selectHero(const char* preselected) {
             do next = (next + step + CardCount) % CardCount; while (!available[next]);
             selected = next;
         }
-        bool start = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+        bool myLevels = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER), start = IsKeyPressed(KEY_P), editor = IsKeyPressed(KEY_E);
 
         BeginTextureMode(canvas);
             ClearBackground(GetColor(0x1c2835ff));
             const char* title = "CHOOSE YOUR HERO";
-            DrawText(title, (ScreenW - MeasureText(title, 80))/2, 60, 80, GetColor(0xffdb9fff));
+            DrawText(title, (ScreenW - MeasureText(title, 80))/2, 50, 80, GetColor(0xffdb9fff));
 
             for (int i = 0; i < CardCount; i++) {
                 if (!available[i]) GuiDisable();
@@ -153,18 +173,18 @@ const char* selectHero(const char* preselected) {
                 GuiEnable();
             }
 
-            // #131# is raygui's play icon
-            if (GuiButton({(ScreenW - 560)/2.f, 875, 560, 85}, TextFormat("#131# START AS %s", cards[selected].name))) start = true;
-            const char* hint = "Click a hero or press 1-4  |  Left / Right to browse  |  Enter to start  |  Esc to quit";
-            DrawText(hint, (ScreenW - MeasureText(hint, 26))/2, 1000, 26, GetColor(0xa5b9b4ff));
-            // #22# is raygui's pencil icon
-            const bool editor = GuiButton({1480, 65, 340, 70}, "#22# LEVEL EDITOR");
-            const bool myLevels = GuiButton({100, 65, 340, 70}, "#131# MY LEVELS");
+            // #131# play, #64# target and #22# pencil are raygui icons
+            if (modeButton(0, "#131# MY LEVELS", "Play levels with this hero", true)) myLevels = true;
+            if (modeButton(1, "#64# PRACTICE", TextFormat("Training ground: try the skills of %s", cards[selected].name), false)) start = true;
+            if (modeButton(2, "#22# LEVEL EDITOR", "Make levels, tiles, characters and enemies", false)) editor = true;
+            const char* hint = "1-4 or Left / Right: hero   |   Enter: my levels   |   P: practice   |   E: editor   |   Esc: quit";
+            DrawText(hint, (ScreenW - MeasureText(hint, 24))/2, 1012, 24, GetColor(0x7f93a0ff));
         EndTextureMode();
 
         if (myLevels) chosen = MyLevelsChoice;
         else if (editor) chosen = LevelEditorChoice;
         else if (start) chosen = cards[selected].id;
+        if (chosen) lastChoice = cards[selected].id;
 
         BeginDrawing();
             ClearBackground(GetColor(0x1c2835ff));

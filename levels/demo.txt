@@ -18,6 +18,8 @@ tiles
  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  .  .  .  0  0  0  0  0 16 16 16 16  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0  0
  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  .  .  .  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1  1
 next physics
+background mountains
+music theme 60
 unit npc 6 11 -1 100 - Careful! Skeletons ahead.
 unit swordsman 14 11 -1 100 -
 unit swordsman 41 11 -1 100 -
