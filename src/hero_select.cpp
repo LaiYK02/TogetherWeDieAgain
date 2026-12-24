@@ -73,6 +73,9 @@ void drawPreview(const HeroCard& card, Texture2D sheet, Rectangle area, float ti
 }
 } // namespace
 
+const char* const LevelEditorChoice = "level_editor";
+const char* const MyLevelsChoice = "my_levels";
+
 const char* selectHero(const char* preselected) {
     Texture2D sheets[CardCount];
     bool available[CardCount];
@@ -154,9 +157,14 @@ const char* selectHero(const char* preselected) {
             if (GuiButton({(ScreenW - 560)/2.f, 875, 560, 85}, TextFormat("#131# START AS %s", cards[selected].name))) start = true;
             const char* hint = "Click a hero or press 1-4  |  Left / Right to browse  |  Enter to start  |  Esc to quit";
             DrawText(hint, (ScreenW - MeasureText(hint, 26))/2, 1000, 26, GetColor(0xa5b9b4ff));
+            // #22# is raygui's pencil icon
+            const bool editor = GuiButton({1480, 65, 340, 70}, "#22# LEVEL EDITOR");
+            const bool myLevels = GuiButton({100, 65, 340, 70}, "#131# MY LEVELS");
         EndTextureMode();
 
-        if (start) chosen = cards[selected].id;
+        if (myLevels) chosen = MyLevelsChoice;
+        else if (editor) chosen = LevelEditorChoice;
+        else if (start) chosen = cards[selected].id;
 
         BeginDrawing();
             ClearBackground(GetColor(0x1c2835ff));

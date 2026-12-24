@@ -1,11 +1,13 @@
 #include "character.h"
+#include "terrain.h"
 #include <cmath>
 #include <string>
 
 // WarGreymon V13. The arena owns input buffering, jumping, stamina and damage feedback.
 // Atlases retain their original (160,224) foot anchor and right-facing artwork.
 namespace {
-constexpr float Ground = 242, Foot = 22, Left = 17, Right = 623;
+constexpr float Ground = 242, Foot = 22; // Ground is the pier. Levels answer through terrain().
+constexpr float ClawHeight = 30, CrushHeight = 34, TauntHeight = 64; // Reach above and below, in levels
 constexpr float Scale = .4f, PreviewScale = Scale / 1.25f;
 constexpr float DashLength = .38f, DashDistance = 170*PreviewScale;
 constexpr float ShieldPlant = .18f;
@@ -269,7 +271,7 @@ class WarGreymon final : public Character {
     float startX=0, lastX=Player{}.position.x;
     int hitSide=1;
     size_t gaiaTarget=0;
-    float aimX=0, launchX=0;
+    float aimX=0, launchX=0, startY=Ground, aimY=Ground;
     bool havePosition=false, queued=false;
     std::vector<bool> struck;
     float resistance=0;
@@ -277,8 +279,9 @@ class WarGreymon final : public Character {
         float origin=0, age=-1;
         int dir=1;
         std::vector<size_t> caught;
+        float y=Ground, room=0; // Height, and the distance to the wall
         float progress() const { return unit(age/CrushTravel); }
-        float distance() const { return dir>0?Right-origin:origin-Left; }
+        float distance() const { return room; }
         float offset() const {
             // Keep the original travel on short casts and extend it to the far wall on long casts.
             return mix(80*PreviewScale,std::max(distance(),840*PreviewScale),progress());
@@ -314,7 +317,7 @@ class WarGreymon final : public Character {
     }
     void locomotion(const Player& p,bool moving) {
         Action next=moving?Walk:Idle;
-        if (p.position.y<Ground) next=p.verticalSpeed<0?Jump:Fall;
+        if (!terrain().onGround(p)) next=p.verticalSpeed<0?Jump:Fall;
         else if (state==Jump || state==Fall || (state==Land && age<.14f)) next=Land;
         if (next!=state) enter(next);
     }
@@ -357,6 +360,7 @@ class WarGreymon final : public Character {
             Enemy& e=enemies[i];
             float ahead=(e.x-wave.origin)*wave.dir;
             if (e.hp<=0 || e.platform!=0 || ahead<-8 || ahead>front+9 ||
+                !terrain().canHit({wave.origin,wave.y},i,CrushHeight) ||
                 std::find(caught.begin(),caught.end(),i)!=caught.end()) continue;
             damage(e,CrushDamage);
             caught.push_back(i);
@@ -376,7 +380,7 @@ class WarGreymon final : public Character {
             e.forcedMoveTime=offset>=limit?WallHold:.06f;
             limit=std::max(0.f,limit-20);
         }
-        if (wave.age>=CrushTravel) wave.age=-1;
+        if (wave.age>=CrushTravel || terrain().solid({wave.origin+wave.dir*wave.offset(),wave.y})) wave.age=-1;
     }
 
     void advanceReturns(const Player& p,std::vector<Enemy>& enemies,float dt) {
@@ -393,22 +397,24 @@ class WarGreymon final : public Character {
             shot.pos.x+=shot.velocity.x*dt;
             shot.pos.y+=shot.velocity.y*dt;
             Enemy* nearest=nullptr;
-            for (Enemy& e:enemies) {
+            for (size_t i=0;i<enemies.size();++i) {
+                Enemy& e=enemies[i];
                 if (e.hp<=0 || e.platform!=0 ||
-                    !CheckCollisionCircleLine({e.x,Ground+5},12,from,shot.pos)) continue;
+                    !CheckCollisionCircleLine({e.x,terrain().enemyY(i)+5},12,from,shot.pos)) continue;
                 if (!nearest || (e.x-nearest->x)*shot.velocity.x<0) nearest=&e;
             }
             if (nearest) { damage(*nearest,shot.damage); shot.damage=0; }
         }
         returns.erase(std::remove_if(returns.begin(),returns.end(),[](const ReturnShot& shot) {
-            return !shot.damage || shot.pos.x<0 || shot.pos.x>640 || shot.pos.y<0 || shot.pos.y>264;
+            return !shot.damage || terrain().outside(shot.pos);
         }),returns.end());
     }
 
     void resolve(Player& p,std::vector<Enemy>& enemies,float previous) {
         if (state==Shield && age>=FieldOpen && age<FieldClose) protect(p);
         if (state==Gaia && previous<GaiaImpact && age>=GaiaImpact) {
-            for (Enemy& e:enemies) if (e.hp>0 && e.platform==0) damage(e,GaiaDamage);
+            for (size_t i=0;i<enemies.size();++i)
+                if (enemies[i].hp>0 && enemies[i].platform==0 && terrain().inView(i)) damage(enemies[i],GaiaDamage);
             return;
         }
         if (state!=Attack && state!=Taunt) return;
@@ -418,11 +424,13 @@ class WarGreymon final : public Character {
             if (struck[i] || e.hp<=0 || e.platform!=0) continue;
             float ahead=(e.x-p.position.x)*facing;
             if (state==Attack) {
-                if (age<.30f || previous>=.56f || ahead<-8 || ahead>60) continue;
+                if (age<.30f || previous>=.56f || ahead<-8 || ahead>60 ||
+                    !terrain().canHit(p.position,i,ClawHeight)) continue;
                 damage(e,ClawDamage);
             } else {
                 float radius=mix(40*PreviewScale,TauntRadius,smooth(tauntProgress(age)));
-                if (age<.25f || std::abs(ahead)>radius || e.boss) continue;
+                if (age<.25f || std::abs(ahead)>radius || e.boss ||
+                    !terrain().canHit(p.position,i,TauntHeight)) continue;
                 e.windup=0;
                 e.cooldown=std::max(e.cooldown,.65f);
                 targets.push_back({i,TauntDuration});
@@ -435,7 +443,7 @@ class WarGreymon final : public Character {
     // Respawns reuse enemy slots, so discard a dead target as soon as it disappears.
     void trackGaia(const std::vector<Enemy>& enemies,bool acquire) {
         auto valid=[&](size_t i) {
-            return i<enemies.size() && enemies[i].hp>0 && enemies[i].platform==0;
+            return i<enemies.size() && enemies[i].hp>0 && enemies[i].platform==0 && terrain().inView(i);
         };
         if (acquire || !valid(gaiaTarget)) {
             gaiaTarget=enemies.size();
@@ -444,8 +452,8 @@ class WarGreymon final : public Character {
                     std::abs(enemies[i].x-startX)<std::abs(enemies[gaiaTarget].x-startX)))
                     gaiaTarget=i;
         }
-        if (valid(gaiaTarget)) aimX=enemies[gaiaTarget].x;
-        else if (acquire) aimX=std::max(Left,std::min(Right,startX+facing*125));
+        if (valid(gaiaTarget)) { aimX=enemies[gaiaTarget].x; aimY=terrain().enemyY(gaiaTarget); }
+        else if (acquire) { aimX=terrain().reach({startX,startY},startX+facing*125); aimY=startY; }
     }
 
     void gaiaMotion(Player& p,const std::vector<Enemy>& enemies,float previous) {
@@ -453,12 +461,14 @@ class WarGreymon final : public Character {
             trackGaia(enemies,true);
             if (aimX!=startX) facing=aimX>startX?1:-1;
             // Leave clearance for the raised arms and energy ball along either screen edge.
-            launchX=std::max(80.f,std::min(560.f,startX-facing*22));
+            const Rectangle view=terrain().view();
+            launchX=std::max(view.x+80,std::min(view.x+view.width-80,startX-facing*22));
+            launchX=terrain().reach({startX,startY},launchX);
         } else if (previous<GaiaImpact) trackGaia(enemies,false);
         float rise=unit((age-.36f)/.66f), land=smooth((age-2.62f)/1.03f);
         float lift=(1-(1-rise)*(1-rise))*(1-land);
         float bob=2.2f*std::sin((age-1.02f)*7)*smooth((age-1.02f)/.18f)*(1-land);
-        p.position={mix(startX,launchX,lift),Ground-75*lift-bob};
+        p.position={mix(startX,launchX,lift),startY-75*lift-bob};
         p.facing=facing;
         p.verticalSpeed=0;
         p.invulnerable=std::max(p.invulnerable,.04f);
@@ -473,7 +483,7 @@ class WarGreymon final : public Character {
         if (state==Gaia || state==Revive || state==Dash) return;
         if (p.dodging()) {
             facing=p.facing;
-            startX=havePosition?lastX:p.position.x;
+            startX=havePosition?terrain().previousX(lastX):p.position.x;
             raising=false;
             enter(Dash);
             p.dash.start(DashLength);
@@ -500,7 +510,7 @@ class WarGreymon final : public Character {
         if (state==Attack && p.attackPressed) queued=true;
         if (!freeMove() || p.staggered()) return;
         locomotion(p,moving);
-        if (p.position.y<Ground) return;
+        if (!terrain().onGround(p)) return;
         facing=p.facing;
         if (p.attackPressed) enter(Attack);
         else if (IsKeyPressed(KEY_Q) && p.skills[SkillQ].ready()) {
@@ -516,6 +526,7 @@ class WarGreymon final : public Character {
         } else if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready()) {
             enter(Gaia);
             startX=p.position.x;
+            startY=p.position.y;
             p.skills[Ultimate].start(GaiaCD);
         }
     }
@@ -568,7 +579,7 @@ public:
         if (!attack.projectile || p.parryTime<=0 || p.blocking || p.perfectTime>0 ||
             p.hp<=0 || p.dodging() || !CheckCollisionCircles(attack.to,2,p.position,10))
             return GuardResult::Standard;
-        float dx=source.x-attack.to.x, dy=Ground+5-attack.to.y;
+        float dx=source.x-attack.to.x, dy=terrain().enemyY(attack.source)+5-attack.to.y;
         float speed=std::hypot(attack.velocity.x,attack.velocity.y);
         float factor=speed/std::max(1.f,std::hypot(dx,dy));
         pending={attack.to,{dx*factor,dy*factor},attack.damage};
@@ -579,6 +590,7 @@ public:
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
         bool moving=IsKeyDown(KEY_A)!=IsKeyDown(KEY_D);
+        lastX=terrain().previousX(lastX);
         if (p.blocking) p.parryTime=0; // A held guard pays normal block cost, even during the window overlap.
         resistance=std::max(0.f,resistance-dt);
         chooseAction(p,moving);
@@ -592,13 +604,13 @@ public:
             // movement speed, and pressing against a wall must not cycle the feet.
             if (dt>0) {
                 float distance=havePosition?std::abs(p.position.x-lastX):0;
-                if (moving && p.position.y>=Ground && distance>0)
+                if (moving && terrain().onGround(p) && distance>0)
                     guardWalkTime=std::fmod(std::max(0.f,guardWalkTime)+distance/WalkSpeed,WalkCycle);
                 else guardWalkTime=-1;
             }
         }
         if (state==Dash) {
-            p.position.x=std::max(Left,std::min(Right,startX+facing*DashDistance*smooth(age/.34f)));
+            p.position.x=terrain().reach(p.position,startX+facing*DashDistance*smooth(age/.34f));
             p.dashTime=.05f;
             p.facing=facing;
         } else if (state==Gaia || state==Revive) {
@@ -614,18 +626,18 @@ public:
             p.facing=facing;
             if (state==Gaia) gaiaMotion(p,enemies,previous);
             else {
-                p.position={lastX,Ground};
+                p.position={lastX,terrain().previousY(Ground)};
                 p.verticalSpeed=0;
                 p.invulnerable=std::max(p.invulnerable,.04f);
             }
         } else if (state==Attack || state==Crush || state==Taunt || state==Shield) {
             if (havePosition && previous>0) p.position.x=lastX;
-            p.position.y=Ground;
-            p.verticalSpeed=0;
+            if (p.verticalSpeed<0) terrain().cancelJump(p); // No jumping out of an attack
             p.facing=facing;
         }
         if (state==Crush && previous<CrushLaunch && age>=CrushLaunch) {
-            wave={p.position.x,0,facing,{}};
+            wave={p.position.x,0,facing,{},p.position.y,0};
+            wave.room=std::abs(terrain().reach(p.position,p.position.x+facing*700)-p.position.x);
             pushWave(enemies,age-CrushLaunch);
         } else pushWave(enemies,dt);
         advanceReturns(p,enemies,dt);
@@ -775,7 +787,7 @@ private:
     void drawDescent(float x,float y,int dir,float landing) const {
         // Continue directly from the apex (12), unfold the legs (16), then
         // plant both feet (20). Height also handles fast drops with S held.
-        float extend=unit(1-(Ground+Foot-y)/46.f);
+        float extend=terrain().caughtOnEdge()?1:unit(1-(terrain().floorBelow({x,y-Foot})-y)/46.f);
         int frame=12+int(4*extend+.5f);
         if (landing>0) frame=16+int(4*unit(landing/.12f)+.5f);
         // The two transitional cells have different foot offsets.
@@ -790,7 +802,7 @@ private:
         else drawDescent(x,y,facing,age-3.65f);
         if (age<GaiaImpact) {
             float r=11+2*std::sin(age*9);
-            float cy=Ground-25;
+            float cy=aimY-25;
             for (int side:{-1,1}) {
                 Vector2 tip{aimX+side*r,cy};
                 DrawLineEx(tip,{tip.x+side*4,cy-4},1.5f,GOLD);
@@ -801,10 +813,11 @@ private:
         // The atlas itself contains downward travel in cells 51-61. Subtract it
         // before moving the orb in world space so it never overshoots a moving target.
         int n=std::min(95,int(age*24));
-        float width=400, cx=startX, cy=Ground+Foot;
+        float width=400, cx=startX, cy=startY+Foot;
         float anchorX=200, anchorY=242;
         if (n>=62) {
             cx=aimX;
+            cy=aimY+Foot;
             width=mix(480,640,smooth((age-GaiaImpact)/.24f));
         } else if (n>=20) {
             constexpr float descent[]={70,73,83,96,113,131,150,168,182,192,198};
@@ -814,7 +827,7 @@ private:
             anchorY=n<51?76+5*std::sin((n-23)*.16f):descent[n-51];
             float aboveHands=y-78-42*growth;
             cx=mix(x+facing*6,aimX,smooth(flight));
-            cy=mix(aboveHands,Ground-21,flight*flight);
+            cy=mix(aboveHands,aimY-21,flight*flight);
             width=mix(330,385,growth);
         }
         float scale=width/400;
@@ -823,7 +836,7 @@ private:
         Rectangle src{float(n%8*400),float(n%32/8*300),400.f*facing,300};
         Texture2D atlas=art.gaia[n/32];
         if (!atlas.id) return;
-        if (art.flashes[n].a) DrawRectangle(0,0,640,360,art.flashes[n]);
+        if (art.flashes[n].a) DrawRectangleRec(terrain().view(),art.flashes[n]);
         // The fading take-off ring shares a few cels with the first spark.
         // Keep its bottom half planted at the original jump point.
         bool split=n>=20 && n<=26;
@@ -832,7 +845,7 @@ private:
         DrawTexturePro(atlas,src,{left,top,width,height},{0,0},0,WHITE);
         if (split) {
             src.y+=150;
-            DrawTexturePro(atlas,src,{startX-200,Ground+Foot-92,400,150},{0,0},0,WHITE);
+            DrawTexturePro(atlas,src,{startX-200,startY+Foot-92,400,150},{0,0},0,WHITE);
         }
     }
 
@@ -878,8 +891,8 @@ public:
         if (wave.age>=0) {
             float q=wave.progress(), size=crushSize(q), alpha=unit((1-q)*5);
             float px=wave.origin+wave.dir*wave.offset();
-            effect(art.projectile,px,Ground+Foot-size*.47f,size*1.18f,size,alpha,wave.dir);
-            effect(art.wave,px-wave.dir*55*PreviewScale,Ground+Foot-35*PreviewScale,
+            effect(art.projectile,px,wave.y+Foot-size*.47f,size*1.18f,size,alpha,wave.dir);
+            effect(art.wave,px-wave.dir*55*PreviewScale,wave.y+Foot-35*PreviewScale,
                    175*PreviewScale,90*PreviewScale,.55f*alpha,wave.dir);
         }
         if (state==Gaia) { drawGaia(x,y); return; }

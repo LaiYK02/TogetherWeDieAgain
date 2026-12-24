@@ -49,7 +49,18 @@
 *      main.cpp counts it down and draws the bar; check p.skills[...].ready() before using a skill.
 *      The Shift slot shows p.dash. If your dash lasts longer than 0.14 s, call p.dash.start(length).
 *
-*   6. TEAMWORK
+*   6. LEVEL EDITOR
+*      Open it from the hero select screen or with: main.exe --editor
+*      Levels are saved in levels/, tile sets are in resources/tilesets/. Code: level.cpp (files,
+*      collision, tile physics), level_editor.cpp (screen), play_test.cpp (playing). MY LEVELS on the hero select
+*      screen (level_select.cpp) plays them without the editor.
+*      A hero works in levels when it asks terrain() (terrain.h) for the ground, walls and enemy heights
+*      instead of using fixed numbers; then add its id to levelHeroes in hero_play.cpp. All four heroes do.
+*      Characters without code: 6x6 sprite sheet + properties in resources/characters/. Code:
+*      sprite_character.cpp (files, drawing), character_screen.cpp (screen).
+*      Enemies and NPCs of a level: units.cpp. They copy the numbers of the enemies below.
+*
+*   7. TEAMWORK
 *      - Do not edit another member's hero file without asking.
 *      - main.cpp and character.h affect everyone: tell the team first, keep changes small.
 *      - Pull before you start. Build and try ALL heroes (keys 1-4) before you push.
@@ -57,7 +68,10 @@
 ********************************************************************************************/
 
 #include "character.h"
+#include "hero_rules.h"
 #include "hero_select.h"
+#include "level_editor.h"
+#include "level_select.h"
 #include "rlgl.h"
 #include <cmath>
 #include <cstring>
@@ -706,9 +720,61 @@ void overlay(const Arena& a,const Character& hero) {
 }
 } // namespace
 
+// ---------- The same rules for levels from the editor (hero_rules.h) ----------
+CharacterFactory heroFactory(const char* id) { return findHero(id); }
+float heroStep(Player& p,float dt) {
+    float step=dt*(1-(1-PerfectSlow)*perfectAmount(p));
+    p.perfectTime=std::max(0.f,p.perfectTime-dt);
+    return step;
+}
+void heroMove(Player& p,float dt,const MovementSettings& movement) { movePlayer(p,dt,movement); }
+void heroHurt(Player& p,int damage,bool canGuard) { hurt(p,damage,canGuard); }
+void heroSkills(Player& p,float step,float dt) { tickSkills(p,step,dt); }
+void heroHud(const Player& p,const Character& hero) { hud(p,false); skillBar(p,hero.movementSettings().dashCost); }
+// Every hit is a small pier of its own, drawn at the height of the enemy
+struct HitEffects::Data {
+    struct Hit { Arena arena; float down, age; };
+    std::vector<Hit> hits;
+    Impact screen;      // Only stop and shake
+};
+HitEffects::HitEffects():data(new Data) {}
+HitEffects::~HitEffects()=default;
+void HitEffects::add(const Player& p,Vector2 enemy,int damage) {
+    data->hits.push_back({});
+    Data::Hit& hit=data->hits.back();
+    hit.arena.player=p;
+    hit.arena.enemies={{false,enemy.x}};
+    hit.arena.impact.reactions.resize(1);
+    addImpact(hit.arena,0,damage);
+    hit.down=enemy.y-RestY; hit.age=0;
+    data->screen.stop=HitStopTime; data->screen.shake=ShakeTime;
+}
+void HitEffects::shake(float seconds) { data->screen.shake=std::max(data->screen.shake,seconds); }
+float HitEffects::step(float dt) {
+    float step=data->screen.stop>0?0:dt;
+    data->screen.stop=std::max(0.f,data->screen.stop-dt);
+    return step;
+}
+void HitEffects::update(float step) {
+    data->screen.shake=std::max(0.f,data->screen.shake-step);
+    for(Data::Hit& hit:data->hits) { hit.arena.enemies[0].effect.speed=0; updateImpact(hit.arena,step); hit.age+=step; }
+    data->hits.erase(std::remove_if(data->hits.begin(),data->hits.end(),[](const Data::Hit& hit){return hit.age>=1;}),data->hits.end());
+}
+void HitEffects::draw() const {
+    for(const Data::Hit& hit:data->hits) { rlPushMatrix(); rlTranslatef(0,hit.down,0); drawImpact(hit.arena.impact); rlPopMatrix(); }
+}
+Camera2D HitEffects::camera(const Player& p,Vector2 view,bool parryCamera) const {
+    Player local=p;
+    local.position={p.position.x-view.x,p.position.y-view.y};
+    Camera2D camera=viewCamera(data->screen,local,parryCamera);
+    camera.target.x+=view.x; camera.target.y+=view.y;
+    return camera;
+}
+
 int main(int argc,char** argv) {
     // --hero <id> starts straight away with that hero; without it the hero select screen opens
     const char* chosen=argc==3 && std::strcmp(argv[1],"--hero")==0?argv[2]:nullptr;
+    bool editing=argc==2 && std::strcmp(argv[1],"--editor")==0, myLevels=false;
     if(chosen && !findHero(chosen)) { TraceLog(LOG_ERROR,"Unknown hero: %s",chosen); return 1; }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(W*RenderScale,H*RenderScale,"Together We Die Again | Saltwind Pier");
@@ -719,7 +785,14 @@ int main(int argc,char** argv) {
     // A 1080p screen has no room for a title bar around 1920x1080: go borderless instead.
     int monitor=GetCurrentMonitor();
     if(GetMonitorWidth(monitor)<=W*RenderScale || GetMonitorHeight(monitor)<=H*RenderScale) ToggleBorderlessWindowed();
-    if(!chosen) chosen=selectHero(heroSlots[0]);   // Hero select screen (hero_select.cpp)
+    while(!chosen) {
+        if(editing && !runLevelEditor()) break;     // Level editor (level_editor.cpp); window closed
+        if(myLevels && !runLevelSelect()) break;    // Levels from the editor (level_select.cpp)
+        chosen=selectHero(heroSlots[0]);            // Hero select screen (hero_select.cpp)
+        editing=chosen==LevelEditorChoice; myLevels=chosen==MyLevelsChoice;
+        if(!editing && !myLevels) break;
+        chosen=nullptr;
+    }
     if(!chosen) { CloseWindow(); return 0; }        // Closed the window on the select screen
     CharacterFactory factory=findHero(chosen);
     SkeletonArt art;

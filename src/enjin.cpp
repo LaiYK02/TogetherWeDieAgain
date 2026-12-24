@@ -1,4 +1,4 @@
-#include "character.h"
+#include "terrain.h"
 #include <cmath>
 #include <string>
 
@@ -11,9 +11,7 @@ namespace {
 constexpr float FrameSize = 256;        // Every frame of every sheet is 256x256
 constexpr float SpriteScale = 0.375f;   // Sheet pixels -> game pixels
 constexpr float FootRow = 190;          // Row inside a frame where the feet stand
-constexpr float GroundY = 242;          // Player centre when standing on the pier
-constexpr float FootOffset = 22;        // Player centre -> pier surface
-constexpr float LeftEdge = 17, RightEdge = 623;
+constexpr float FootOffset = 22;        // Player centre -> ground
 
 constexpr int ComboCount = 5;
 constexpr float AttackFps = 18;
@@ -85,8 +83,9 @@ constexpr float FlurryReach = 200;
 constexpr float WaveSpeed = 380, WaveHitWidth = 16;
 constexpr float WaveRange = 160, WaveFade = 40;     // Flies this far ahead, fading out over the last WaveFade
 // The wave is a crescent in 3D, tipped so one end comes toward the camera (bigger and brighter)
+constexpr float WaveHitHeight = 40, IaiHitHeight = 30, ClawHitHeight = 30;   // How far above or below they still hit
 constexpr float WaveRadius = 36, WaveBulge = 0.8f, WaveThickness = 11, WaveTip = 60, WaveDepth = 90;
-constexpr float ScreenLeft = -80, ScreenRight = 720;
+constexpr float WaveOutside = 80;        // Gone this far outside the screen
 
 // Ultimate (F): sword rain. Enjin raises the sword (cannot move or be hurt), ten swords of light
 // circle him and fly up, a row of swords hangs from the top edge of the screen and rains down for
@@ -98,7 +97,7 @@ constexpr int RainSwords = 560, RainRow = 24, RainOrbit = 10, RainDamage = 10;
 constexpr float RainHitWidth = 10;
 constexpr float RainPulse = 0.5f;       // Rain damage is added up and dealt twice a second, so the hit stop
                                         // in main.cpp does not freeze the game for every sword
-constexpr float ScreenW = 640, ScreenH = 360, Pier = GroundY + FootOffset;
+constexpr float ScreenW = 640, ScreenH = 360;
 constexpr float GiantAhead = 200, GiantStart = 6.4f, GiantFall = 1.2f;
 constexpr float GiantBlade = 1300, GiantGuard = 30, GiantGrip = 250, GiantHilt = GiantGuard + GiantGrip + 40;   // A blade about five times its width
 constexpr float GiantHalfWidth = 130, GiantPoint = 130, GiantReach = 150, GiantFrom = -30;
@@ -185,7 +184,7 @@ struct Skin {
 };
 
 struct Wave { float x, y; int dir; float age; std::vector<bool> hit; float tip; };
-struct RainDrop { float x, spawn, speed; bool landed; float landAt; };
+struct RainDrop { float x, spawn, speed; bool landed; float landAt, floor; };
 struct Hooked { size_t enemy; float from, at; };     // Enemy dragged by the claw; where it was; enemy x now
 float noise(float a, float b, float c) { float h = std::sin(a*12.9898f + b*78.233f + c*37.719f)*43758.5453f; return h - std::floor(h); }
 struct Mote { Vector2 pos, vel; float age, life; Color color; float size; float z = 0; };   // z > 0: in front of Enjin
@@ -196,12 +195,15 @@ class Enjin final : public Character {
     bool raining = false, giantDone = false;
     float rainTime = 0, rainX = 0, pulseTime = 0;
     int rainDir = 1;
+    Vector2 rainAt{};                   // Top left of the screen at the cast: in a level the rain stays there
+    float rainGround = 0, giantFloor = 0;   // Ground under Enjin at the cast and where the giant sword lands
     std::vector<RainDrop> drops;
     std::vector<int> rainOwed;          // Rain damage waiting for the next pulse, per enemy
     Texture2D iai[2]{}, clawArt[2]{};   // [1]: with the burning sword
     float iaiCharge = 0, iaiFrom = 0, iaiTo = 0, iaiBurst = -1;     // iaiBurst: time since the cuts burst
     bool iaiDone = false;
-    std::vector<float> iaiMarks;        // x of every enemy cut by the dash
+    float iaiY = 0;                     // Height of the cut
+    std::vector<Vector2> iaiMarks;      // Every enemy cut by the dash
     std::vector<size_t> iaiCut;
     std::vector<Hooked> hooks;
     float stunLeft = 0;                 // The dragged enemies are stunned this long
@@ -224,7 +226,8 @@ class Enjin final : public Character {
     Vector2 parryAt{};
     int parryFacing = 1;
     bool guardMoving = false;           // Walking with the sword raised
-    float lastX = 0, lastY = GroundY;
+    float lastX = 0;
+    bool lastGround = true;             // Stood on the ground at the end of the last update
     int hitWindow = -1;                 // Row of hitWindows last in use
     float chase = 0;                    // Distance left to follow a knocked back enemy
     std::vector<bool> struck;           // Enemies already hit in that window
@@ -283,15 +286,15 @@ class Enjin final : public Character {
     }
     bool guarding() const { return state == State::Guard || state == State::GuardHit; }
     void raiseGuard() { guardHand = 0; enter(State::Guard); }
-    bool enemyAhead(float x, const std::vector<Enemy>& enemies) const {
-        for (const Enemy& e : enemies) {
-            float forward = (e.x - x)*facing;
-            if (e.hp > 0 && forward >= 0 && forward < LungeStop) return true;
+    bool enemyAhead(Vector2 at, const std::vector<Enemy>& enemies) const {
+        for (size_t i = 0; i < enemies.size(); i++) {
+            const Enemy& e = enemies[i];
+            float forward = (e.x - at.x)*facing;
+            if (e.hp > 0 && terrain().canHit(at, i, AttackHeight) && forward >= 0 && forward < LungeStop) return true;
         }
         return false;
     }
     void hitEnemies(const Player& p, std::vector<Enemy>& enemies) {
-        if (std::abs(p.position.y - GroundY) > AttackHeight) return;
         int frame = int(stateTime*AttackFps), now = -1, row = 0;
         const HitWindow* table = ultCombo ? ultHitWindows : hitWindows;
         int rows = ultCombo ? int(sizeof(ultHitWindows)/sizeof(HitWindow)) : int(sizeof(hitWindows)/sizeof(HitWindow));
@@ -311,6 +314,7 @@ class Enjin final : public Character {
             Enemy& e = enemies[i];
             float forward = (e.x - p.position.x)*facing;
             if (struck[i] || e.hp <= 0 || forward < (w.bothSides ? -w.reach : -8) || forward > w.reach) continue;
+            if (!terrain().canHit(p.position, i, AttackHeight)) continue;
             struck[i] = true;
             if (!(ultCombo && comboStep == ComboCount - 1)) chase = ChaseDistance;
             strike(e, AttackDamage);
@@ -330,7 +334,7 @@ class Enjin final : public Character {
             w.age += dt;
             w.hit.resize(enemies.size(), false);
             for (size_t i = 0; i < enemies.size(); i++)
-                if (!w.hit[i] && enemies[i].hp > 0 && std::abs(enemies[i].x - w.x) < WaveHitWidth) {
+                if (!w.hit[i] && enemies[i].hp > 0 && std::abs(enemies[i].x - w.x) < WaveHitWidth && terrain().canHit({w.x, w.y}, i, WaveHitHeight)) {
                     w.hit[i] = true;
                     strike(enemies[i], AttackDamage);
                 }
@@ -341,7 +345,11 @@ class Enjin final : public Character {
                                  trail[GetRandomValue(0, 3)], GetRandomValue(0, 2) ? 1.f : 2.f});
             }
         }
-        waves.erase(std::remove_if(waves.begin(), waves.end(), [](const Wave& w) { return w.age*WaveSpeed >= WaveRange || w.x < ScreenLeft || w.x > ScreenRight; }), waves.end());
+        const Rectangle view = terrain().view();
+        waves.erase(std::remove_if(waves.begin(), waves.end(), [view](const Wave& w) {
+            return w.age*WaveSpeed >= WaveRange || w.x < view.x - WaveOutside || w.x > view.x + view.width + WaveOutside
+                || terrain().solid({w.x, w.y});
+        }), waves.end());
         for (Mote& m : motes) {
             m.age += dt;
             m.pos.x += m.vel.x*dt; m.pos.y += m.vel.y*dt;
@@ -376,13 +384,15 @@ class Enjin final : public Character {
         }
     }
     // ---------- the ultimate: sword rain ----------
-    static float dropY(const RainDrop& d, float t) { float f = t - d.spawn; return RainSky + RainOver + f*f*RainGravity + f*d.speed; }
-    static float dropLands(const RainDrop& d) {
-        float h = Pier - RainSky - RainOver;
+    float dropY(const RainDrop& d, float t) const { float f = t - d.spawn; return rainAt.y + RainSky + RainOver + f*f*RainGravity + f*d.speed; }
+    float dropLands(const RainDrop& d) const {
+        float h = std::max(1.f, d.floor - rainAt.y - RainSky - RainOver);
         return d.spawn + (-d.speed + std::sqrt(d.speed*d.speed + 4*RainGravity*h))/(2*RainGravity);
     }
     float giantX() const { return rainX + rainDir*GiantAhead; }
-    static float giantHit() { return GiantStart + GiantFall*std::sqrt((Pier - GiantFrom)/GiantDistance); }
+    float giantHit() const { return GiantStart + GiantFall*std::sqrt(std::max(0.f, giantFloor - rainAt.y - GiantFrom)/GiantDistance); }
+    // The swords fall through everything above their floor and hurt whoever is in the way
+    bool inRain(size_t enemy, float floor) const { float y = terrain().enemyY(enemy); return y >= rainAt.y && y < floor; }
     void beginRain(Player& p) {
         p.skills[Ultimate].start(RainCooldown);
         queued = false;
@@ -390,11 +400,16 @@ class Enjin final : public Character {
         raining = true; giantDone = false;
         rainTime = 0; pulseTime = 0;
         rainX = p.position.x; rainDir = facing;
+        rainAt = {terrain().view().x, terrain().view().y};
+        rainGround = terrain().floorBelow(p.position);
+        giantFloor = terrain().floorBelow({giantX(), p.position.y});
         drops.clear();
-        for (int k = 0; k < RainSwords; k++)
-            drops.push_back({8 + GetRandomValue(0, 1000)/1000.f*(ScreenW - 16),
+        for (int k = 0; k < RainSwords; k++) {
+            drops.push_back({rainAt.x + 8 + GetRandomValue(0, 1000)/1000.f*(ScreenW - 16),
                              RainStart + k*(RainEnd - RainStart - 0.3f)/RainSwords + GetRandomValue(-20, 20)/1000.f,
-                             float(GetRandomValue(160, 240)), false, 0});
+                             float(GetRandomValue(160, 240)), false, 0, 0});
+            drops.back().floor = terrain().floorBelow({drops.back().x, p.position.y});
+        }
     }
     void payRain(std::vector<Enemy>& enemies) {
         for (size_t i = 0; i < enemies.size() && i < rainOwed.size(); i++) {
@@ -407,19 +422,19 @@ class Enjin final : public Character {
         rainTime += dt;
         rainOwed.resize(enemies.size(), 0);
         for (RainDrop& d : drops) {
-            if (d.landed || rainTime < d.spawn || dropY(d, rainTime) < Pier) continue;
+            if (d.landed || rainTime < d.spawn || dropY(d, rainTime) < d.floor) continue;
             d.landed = true;
             d.landAt = dropLands(d);
             for (size_t i = 0; i < enemies.size(); i++)
-                if (enemies[i].hp > 0 && std::abs(enemies[i].x - d.x) < RainHitWidth) rainOwed[i] += RainDamage;
+                if (enemies[i].hp > 0 && std::abs(enemies[i].x - d.x) < RainHitWidth && inRain(i, d.floor)) rainOwed[i] += RainDamage;
         }
         pulseTime += dt;
         if (pulseTime >= RainPulse) { pulseTime = 0; payRain(enemies); }
         if (!giantDone && rainTime >= giantHit()) {
             giantDone = true;
             payRain(enemies);
-            for (Enemy& e : enemies)
-                if (e.hp > 0 && std::abs(e.x - giantX()) <= GiantReach) strike(e, GiantDamage);
+            for (size_t i = 0; i < enemies.size(); i++)      // It falls on through the ground
+                if (enemies[i].hp > 0 && std::abs(enemies[i].x - giantX()) <= GiantReach && inRain(i, rainAt.y + ScreenH)) strike(enemies[i], GiantDamage);
         }
         if (rainTime > RainOverAt) { payRain(enemies); raining = false; drops.clear(); }
     }
@@ -459,11 +474,12 @@ class Enjin final : public Character {
         }
     }
     static void giantSword(float x, float tipY) {
+        const Rectangle view = terrain().view();
         const Color dark{11, 13, 28, 255}, darker{21, 26, 51, 255}, black{5, 6, 12, 255}, white{234, 248, 255, 255};
         const Color blue{79, 143, 255, 255}, deep{29, 67, 196, 255}, groove{63, 134, 255, 255};
         for (int u = 0; u <= int(GiantBlade + GiantHilt); u++) {
             float y = tipY - u;
-            if (y < -4 || y > ScreenH + 4) continue;
+            if (y < view.y - 4 || y > view.y + view.height + 4) continue;
             if (u <= GiantBlade) {
                 float w = GiantHalfWidth*std::min(1.f, u/GiantPoint);
                 span(x, y, w + 12, blue, .12f); span(x, y, w + 6, blue, .15f);   // Glow
@@ -505,7 +521,7 @@ class Enjin final : public Character {
     float handX(const Player& p) const { return p.position.x + facing*15; }
     float clawTip(const Player& p) const {
         float k = stepProgress(stateTime, ClawWind, ClawWind + ClawFly);
-        return handX(p) + facing*k*ClawRange;
+        return handX(p) + facing*std::min(k*ClawRange, terrain().clearDistance({handX(p), p.position.y - 10}, facing, ClawRange));
     }
     void skillStep(Player& p, std::vector<Enemy>& enemies) {
         p.position.x = lastX;               // Skills stand still unless they move Enjin themselves
@@ -516,11 +532,12 @@ class Enjin final : public Character {
                 if (!IsKeyDown(KEY_E) || stateTime >= IaiHoldMax) {
                     float dist = IaiMin + (IaiMax - IaiMin)*iaiCharge;
                     iaiFrom = p.position.x;
-                    iaiTo = std::max(LeftEdge, std::min(iaiFrom + facing*dist, RightEdge));
+                    iaiTo = terrain().reach(p.position, iaiFrom + facing*dist);
+                    iaiY = p.position.y;
                     iaiMarks.clear(); iaiCut.clear();
                     for (size_t i = 0; i < enemies.size(); i++) {
                         float along = (enemies[i].x - iaiFrom)*facing;
-                        if (enemies[i].hp > 0 && along >= -4 && along <= std::abs(iaiTo - iaiFrom) + 8) iaiCut.push_back(i);
+                        if (enemies[i].hp > 0 && along >= -4 && along <= std::abs(iaiTo - iaiFrom) + 8 && terrain().canHit(p.position, i, IaiHitHeight)) iaiCut.push_back(i);
                     }
                     iaiDone = false;
                     p.skills[SkillE].start(IaiCooldown);
@@ -529,6 +546,7 @@ class Enjin final : public Character {
             } break;
             case State::IaiDash:
                 p.invulnerable = std::max(p.invulnerable, 0.1f);
+                terrain().glide(p);             // Straight across gaps
                 p.position.x = iaiFrom + (iaiTo - iaiFrom)*stepProgress(stateTime, 0, IaiDashTime);
                 if (stateTime >= IaiDashTime) enter(State::IaiAfter);
                 break;
@@ -537,7 +555,7 @@ class Enjin final : public Character {
                     iaiDone = true;
                     iaiBurst = 0;
                     iaiMarks.clear();
-                    for (size_t i : iaiCut) if (i < enemies.size() && enemies[i].hp > 0) { iaiMarks.push_back(enemies[i].x); strike(enemies[i], IaiDamage); }
+                    for (size_t i : iaiCut) if (i < enemies.size() && enemies[i].hp > 0) { iaiMarks.push_back({enemies[i].x, terrain().enemyY(i) - 8}); strike(enemies[i], IaiDamage); }
                     if (ultTime > 0)                            // With the burning sword it also throws a wave
                         waves.push_back({p.position.x + facing*18, p.position.y - 2, facing, 0, std::vector<bool>(enemies.size(), false), (waveCount++%2 ? WaveTip : -WaveTip)});
                 }
@@ -549,7 +567,7 @@ class Enjin final : public Character {
                     bool taken = false;
                     for (const Hooked& h : hooks) taken = taken || h.enemy == i;
                     float along = (enemies[i].x - handX(p))*facing, reach = (tip - handX(p))*facing;
-                    if (taken || enemies[i].hp <= 0 || along < -6 || along > reach + 8) continue;
+                    if (taken || enemies[i].hp <= 0 || along < -6 || along > reach + 8 || !terrain().canHit(p.position, i, ClawHitHeight)) continue;
                     hooks.push_back({i, enemies[i].x, enemies[i].x});
                     strike(enemies[i], ClawDamage);
                 }
@@ -636,15 +654,16 @@ class Enjin final : public Character {
     void drawSkills(const Player& p) const {
         float chestY = p.position.y - 8;
         if (state == State::IaiCharge) {
-            float c = iaiCharge, dist = std::abs(std::max(LeftEdge, std::min(p.position.x + facing*(IaiMin + (IaiMax - IaiMin)*c), RightEdge)) - p.position.x);
+            float c = iaiCharge, dist = std::abs(terrain().reach(p.position, p.position.x + facing*(IaiMin + (IaiMax - IaiMin)*c)) - p.position.x);
+            const float ground = terrain().floorBelow(p.position);
             for (int i = 0; i < 14; i++) {                  // Energy drawn into the hilt, faster as it fills
                 float g = noise(float(i), 1, 0)*2*PI, ph = std::fmod(stateTime*(1.2f + c*2) + noise(float(i), 2, 0), 1.f), r = 26*(1 - ph);
                 DrawRectangleV({std::round(p.position.x + facing*12 + std::cos(g)*r), std::round(chestY - 4 + std::sin(g)*r*.7f)}, {1, 1},
                                Fade(i%3 ? Color{143, 208, 255, 255} : Color{5, 6, 12, 255}, ph));
             }
             for (float x = 10; x <= dist; x += 3)            // How far the dash will go, shown on the pier
-                DrawRectangleV({std::round(p.position.x + facing*x), Pier - 1}, {2, 2}, Fade(Color{234, 248, 255, 255}, .85f));
-            DrawRectangleV({std::round(p.position.x + facing*dist), Pier - 10}, {1, 10}, WHITE);
+                DrawRectangleV({std::round(p.position.x + facing*x), ground - 1}, {2, 2}, Fade(Color{234, 248, 255, 255}, .85f));
+            DrawRectangleV({std::round(p.position.x + facing*dist), ground - 10}, {1, 10}, WHITE);
             DrawRectangleV({p.position.x - 12, p.position.y - 58}, {24, 2}, Color{11, 16, 48, 255});      // Charge gauge
             DrawRectangleV({p.position.x - 12, p.position.y - 58}, {std::round(24*c), 2}, Color{79, 143, 255, 255});
             if (c >= 1 && std::fmod(stateTime, .3f) < .15f) crossCut(p.position.x + facing*12, chestY - 6, 5, 1);
@@ -653,9 +672,9 @@ class Enjin final : public Character {
             float end = state == State::IaiDash ? p.position.x : iaiTo;
             float alpha = iaiBurst >= 0 ? 1 - iaiBurst/.4f : 1, w = iaiBurst >= 0 ? 2.6f + iaiBurst*20 : 1.6f;
             if (ultTime > 0) w *= 1.8f;
-            slashLine(iaiFrom + facing*6, chestY, end, w, alpha, 3);
+            slashLine(iaiFrom + facing*6, iaiY - 8, end, w, alpha, 3);
             if (iaiBurst >= 0 && iaiBurst < .3f)
-                for (float x : iaiMarks) { crossCut(x, chestY, 16, 1 - iaiBurst/.3f); spark(x, chestY + 10, 6 + iaiBurst*80, 1 - iaiBurst/.3f, int(x)); }
+                for (Vector2 m : iaiMarks) { crossCut(m.x, m.y, 16, 1 - iaiBurst/.3f); spark(m.x, m.y + 10, 6 + iaiBurst*80, 1 - iaiBurst/.3f, int(m.x)); }
         }
         if (state == State::ClawThrow && stateTime >= ClawWind) {
             float tip = clawTip(p), y = p.position.y - 10;
@@ -671,7 +690,7 @@ class Enjin final : public Character {
             for (const Hooked& h : hooks)
                 for (int i = 0; i < 3; i++) {
                     float g = stateTime*8 + i*2.1f + h.enemy;
-                    DrawRectangleV({std::round(h.at + std::cos(g)*7), std::round(Pier - 52 + std::sin(g)*2)}, {2, 1}, Color{255, 224, 138, 255});
+                    DrawRectangleV({std::round(h.at + std::cos(g)*7), std::round(terrain().enemyY(h.enemy) + FootOffset - 52 + std::sin(g)*2)}, {2, 1}, Color{255, 224, 138, 255});
                 }
     }
     // The blue afterimages left along the dash
@@ -693,16 +712,16 @@ class Enjin final : public Character {
             if (t < born) continue;
             float ga = i*2*PI/RainOrbit + t*4.5f, rx = 26 + 30*stepProgress(t, .3f, .8f), z = std::sin(ga);
             if ((z > 0) != front) continue;
-            float x = rainX + std::cos(ga)*rx, y = Pier - 26 + z*14 - std::sin(ga*2 + i)*4, s = 1 + z*.25f;
+            float x = rainX + std::cos(ga)*rx, y = rainGround - 26 + z*14 - std::sin(ga*2 + i)*4, s = 1 + z*.25f;
             float a = std::min(1.f, (t - born)/.15f);
             if (t > 1) {                        // They fly up out of the screen
                 float k = stepProgress(t, 1, 1.4f);
-                float up = y - k*(y + 60);
+                float up = y - k*(y - rainAt.y + 60);
                 x += (rainX - x)*k*.3f;
                 streak(x, up + 20*s, 30*k + 4, a);
                 y = up;
             }
-            if (y > -30) lightSword(x, y - 12*s, false, 20*s, 2.2f*s, a, z < 0);
+            if (y > rainAt.y - 30) lightSword(x, y - 12*s, false, 20*s, 2.2f*s, a, z < 0);
         }
     }
     void drawRainFront() const {
@@ -711,21 +730,21 @@ class Enjin final : public Character {
         drawOrbit(true);
         if (t > 1.3f && t < RainEnd + .3f)      // The row hanging from the top edge, blades down
             for (int i = 0; i < RainRow; i++) {
-                float x = 12 + i*(ScreenW - 24)/(RainRow - 1) + (noise(float(i), 7, 0) - .5f)*6;
+                float x = rainAt.x + 12 + i*(ScreenW - 24)/(RainRow - 1) + (noise(float(i), 7, 0) - .5f)*6;
                 float appear = 1.3f + std::abs(i - RainRow/2.f)/RainRow*.25f;
                 if (t < appear) continue;
                 float a = std::min(1.f, (t - appear)/.12f)*(t > RainEnd ? 1 - (t - RainEnd)/.3f : 1)*(.75f + .25f*std::sin(t*14 + i));
-                lightSword(x, RainSky + std::sin(t*6 + i)*1.5f, true, 22, 2.4f, a);
+                lightSword(x, rainAt.y + RainSky + std::sin(t*6 + i)*1.5f, true, 22, 2.4f, a);
             }
         if (t > 1.3f && t < 1.5f) {
             float f = (t - 1.3f)/.2f;
-            DrawRectangleV({0, 1}, {ScreenW, 1}, Fade(Color{234, 248, 255, 255}, .7f*(1 - f)));
-            DrawRectangleV({0, 2}, {ScreenW, 1}, Fade(Color{63, 134, 255, 255}, .5f*(1 - f)));
+            DrawRectangleV({rainAt.x, rainAt.y + 1}, {ScreenW, 1}, Fade(Color{234, 248, 255, 255}, .7f*(1 - f)));
+            DrawRectangleV({rainAt.x, rainAt.y + 2}, {ScreenW, 1}, Fade(Color{63, 134, 255, 255}, .5f*(1 - f)));
         }
         for (size_t k = 0; k < drops.size(); k++) {
             const RainDrop& d = drops[k];
             if (t < d.spawn) continue;
-            if (d.landed) { float since = t - d.landAt; if (since < .25f) spark(d.x, Pier, 5 + since*40, 1 - since/.25f, int(k)); continue; }
+            if (d.landed) { float since = t - d.landAt; if (since < .25f) spark(d.x, d.floor, 5 + since*40, 1 - since/.25f, int(k)); continue; }
             float y = dropY(d, t), f = t - d.spawn;
             streak(d.x, y - 24, 20 + f*70, .85f);
             lightSword(d.x, y, true, 20, 2.2f, 1);
@@ -733,12 +752,12 @@ class Enjin final : public Character {
         if (t > GiantStart) {
             float gx = giantX(), k = std::min(1.f, (t - GiantStart)/GiantFall), hit = giantHit();
             k *= k;
-            float tipY = GiantFrom + k*GiantDistance;
+            float tipY = rainAt.y + GiantFrom + k*GiantDistance;
             if (k < 1) {
                 for (int i = 0; i < 14; i++) streak(gx + (i - 6.5f)*20, tipY - GiantBlade - GiantHilt - 30, 90 + i%3*40, .55f);
                 if (t < hit) {                  // Its shadow grows on the pier
                     float sh = (t - GiantStart)/(hit - GiantStart);
-                    DrawRectangleV({std::round(gx - 140*sh), Pier + 1}, {std::round(280*sh), 1}, Fade(Color{26, 20, 38, 255}, .4f*sh));
+                    DrawRectangleV({std::round(gx - 140*sh), giantFloor + 1}, {std::round(280*sh), 1}, Fade(Color{26, 20, 38, 255}, .4f*sh));
                 }
                 giantSword(gx, tipY);
             }
@@ -747,20 +766,20 @@ class Enjin final : public Character {
                 if (f < 1) {
                     for (float g = 0; g < 2*PI; g += .008f) {    // Shock wave along the pier
                         float r = 140 + f*220;
-                        DrawRectangleV({std::round(gx + std::cos(g)*r), std::round(Pier + 2 + std::sin(g)*r*.12f)}, {1, 1}, Fade(Color{191, 238, 255, 255}, 1 - f));
-                        DrawRectangleV({std::round(gx + std::cos(g)*(r - 4)), std::round(Pier + 2 + std::sin(g)*(r - 4)*.12f)}, {1, 1}, Fade(Color{63, 134, 255, 255}, (1 - f)*.8f));
+                        DrawRectangleV({std::round(gx + std::cos(g)*r), std::round(giantFloor + 2 + std::sin(g)*r*.12f)}, {1, 1}, Fade(Color{191, 238, 255, 255}, 1 - f));
+                        DrawRectangleV({std::round(gx + std::cos(g)*(r - 4)), std::round(giantFloor + 2 + std::sin(g)*(r - 4)*.12f)}, {1, 1}, Fade(Color{63, 134, 255, 255}, (1 - f)*.8f));
                     }
                     for (int i = 0; i < 40; i++) {           // Splinters and sparks thrown aside
                         float g = PI*noise(float(i), 11, 0), d = f*110*(.4f + noise(float(i), 12, 0)), side = i%2 ? 1.f : -1.f;
-                        DrawRectangleV({std::round(gx + side*(130 + std::abs(std::cos(g))*d)), std::round(Pier - std::abs(std::sin(g))*d + f*f*80)}, {1, 1},
+                        DrawRectangleV({std::round(gx + side*(130 + std::abs(std::cos(g))*d)), std::round(giantFloor - std::abs(std::sin(g))*d + f*f*80)}, {1, 1},
                                        Fade(i%3 ? Color{107, 90, 68, 255} : Color{63, 134, 255, 255}, 1 - f));
                     }
-                    if (f < .1f) DrawRectangle(-200, -200, int(ScreenW) + 400, int(ScreenH) + 400, Fade(WHITE, .65f*(1 - f/.1f)));
+                    if (f < .1f) DrawRectangle(int(terrain().view().x) - 200, int(terrain().view().y) - 200, int(ScreenW) + 400, int(ScreenH) + 400, Fade(WHITE, .65f*(1 - f/.1f)));
                 }
                 if (f < 1.5f) {                  // The glowing cut it leaves in the pier
                     float fade = 1 - f/1.5f;
-                    DrawRectangleV({gx - 130, Pier - 2}, {260, 2}, Fade(Color{191, 238, 255, 255}, .8f*fade));
-                    DrawRectangleV({gx - 130, Pier}, {260, 4}, Fade(Color{5, 6, 12, 255}, .6f*fade));
+                    DrawRectangleV({gx - 130, giantFloor - 2}, {260, 2}, Fade(Color{191, 238, 255, 255}, .8f*fade));
+                    DrawRectangleV({gx - 130, giantFloor}, {260, 4}, Fade(Color{5, 6, 12, 255}, .6f*fade));
                 }
             }
         }
@@ -788,6 +807,7 @@ public:
     Enjin& operator=(const Enjin&) = delete;
 
     void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
+        lastX = terrain().previousX(lastX);
         stateTime += dt;
         comboTime += dt;
         if (parryAge >= 0) parryAge += dt;
@@ -803,16 +823,16 @@ public:
         bool free = !casting && state != State::Dash && !p.staggered();
         if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && free) beginRain(p);
         else if (IsKeyPressed(KEY_Q) && p.skills[SkillQ].ready() && free) beginUlt(p);
-        else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready() && free && p.position.y >= GroundY) { queued = false; enter(State::IaiCharge); }
+        else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready() && free && terrain().onGround(p)) { queued = false; enter(State::IaiCharge); }
         else if (IsKeyPressed(KEY_R) && p.skills[SkillR].ready() && free) { queued = false; hooks.clear(); p.skills[SkillR].start(ClawCooldown); enter(State::ClawThrow); }
         updateSkillEffects(enemies, dt);
         if (state == State::RainCast) {
             p.invulnerable = std::max(p.invulnerable, 0.1f);    // Cannot be hurt while raising the sword
             p.position.x = lastX;
             p.facing = facing;
-            if (stateTime >= RainCastTime) enter(p.position.y < GroundY ? State::Air : State::Idle);
+            if (stateTime >= RainCastTime) enter(terrain().onGround(p) ? State::Idle : State::Air);
             lastX = p.position.x;
-            lastY = p.position.y;
+            lastGround = terrain().onGround(p);
             return;
         }
         if (state == State::UltStart) {
@@ -821,22 +841,23 @@ public:
             p.facing = facing;
             if (!burstDone && ultStartFrame() >= UltBurstFrame) {
                 burstDone = true;
-                for (Enemy& e : enemies)
-                    if (e.hp > 0 && std::abs(e.x - p.position.x) <= UltBurstRadius) strike(e, UltBurstDamage);
+                for (size_t i = 0; i < enemies.size(); i++)
+                    if (enemies[i].hp > 0 && std::abs(enemies[i].x - p.position.x) <= UltBurstRadius
+                        && terrain().canHit(p.position, i, UltBurstRadius)) strike(enemies[i], UltBurstDamage);
             }
             if (stateTime >= ultStartLength()) {
                 ultTime = UltTime;
-                enter(p.position.y < GroundY ? State::Air : State::Idle);
+                enter(terrain().onGround(p) ? State::Idle : State::Air);
             }
             lastX = p.position.x;
-            lastY = p.position.y;
+            lastGround = terrain().onGround(p);
             return;
         }
         readHits(p);
         if (inSkill()) {
             skillStep(p, enemies);
             lastX = p.position.x;
-            lastY = p.position.y;
+            lastGround = terrain().onGround(p);
             return;
         }
 
@@ -853,12 +874,9 @@ public:
             }
         }
 
-        // An attack or dash that started on the ground stays on the ground
-        if ((state == State::Attack || state == State::Dash) && lastY >= GroundY) {
-            p.position.y = GroundY;
-            p.verticalSpeed = 0;
-        }
-        bool grounded = p.position.y >= GroundY;
+        // An attack or dash that started on the ground does not jump
+        if ((state == State::Attack || state == State::Dash) && lastGround && p.verticalSpeed < 0) terrain().cancelJump(p);
+        bool grounded = terrain().onGround(p);
 
         if (state == State::Hurt && hurtKeepsCombo) comboTime = 0;
 
@@ -886,10 +904,10 @@ public:
                 chase -= follow;
                 move += follow;
             }
-            if (!enemyAhead(lastX, enemies)) p.position.x += facing*move;
+            if (!enemyAhead({lastX, p.position.y}, enemies)) p.position.x += facing*move;
         }
-        if (hopping && !enemyAhead(lastX, enemies)) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
-        p.position.x = std::max(LeftEdge, std::min(p.position.x, RightEdge));
+        if (hopping && !enemyAhead({lastX, p.position.y}, enemies)) p.position.x = lastX + facing*HopDistance*AttackFps/(HopEnd - HopStart)*dt;
+        p.position.x = terrain().reach({lastX, p.position.y}, p.position.x);
 
         if (comboTime > ComboWindow && !queued && state != State::Attack) nextCombo = 0;
 
@@ -961,14 +979,14 @@ public:
         else hop = hopping && state == State::Attack && t > 0 && t < 1 ? 4*HopHeight*t*(1 - t) : 0;
 
         lastX = p.position.x;
-        lastY = p.position.y;
+        lastGround = terrain().onGround(p);
     }
 
     void updateDead(Player& p, float dt) override {
         if (state != State::Dead) { enter(State::Dead); guardMoving = false; ultTime = 0; raining = false; drops.clear(); hooks.clear(); iaiBurst = -1; }
         else stateTime += dt;
         // Killed in the air: stays thrown back until the feet touch the ground
-        if (p.position.y < GroundY) stateTime = std::min(stateTime, deathTimes[0] + deathTimes[1]/2);
+        if (!terrain().onGround(p)) stateTime = std::min(stateTime, deathTimes[0] + deathTimes[1]/2);
         hop = std::max(0.f, hop - HopFallSpeed*dt);
         // The shadow leaves with the ash
         float ashTime = stateTime;

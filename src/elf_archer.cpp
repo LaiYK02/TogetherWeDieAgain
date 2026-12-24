@@ -1,4 +1,5 @@
 #include "character.h"
+#include "terrain.h"
 #include <cmath>
 #include <initializer_list>
 #include <string>
@@ -6,7 +7,7 @@
 namespace {
 constexpr int FrameCount = 8;
 constexpr float BodyFrame = 256, SpriteScale = 0.375f, FootRow = 192;
-constexpr float DeckY = 264, FootOffset = 22, GroundY = DeckY - FootOffset, WorldWidth = 640;
+constexpr float FootOffset = 22;
 constexpr float EnemyHalfWidth = 9, EnemyHeight = 36;
 constexpr float MovementTimeScale = 1.2f;
 constexpr float ComboWindow = 0.4f, LandTime = 0.10f;
@@ -33,11 +34,12 @@ int skyFrame(float age) {
     return frame;
 }
 
-int closestEnemy(const std::vector<Enemy>& enemies, float x) {
+int closestEnemy(const std::vector<Enemy>& enemies, Vector2 from) {
     int best = -1;
+    auto distance = [&](int i) { return std::abs(enemies[i].x-from.x) + std::abs(terrain().enemyY(i)-from.y); };
     for (int i = 0; i < int(enemies.size()); ++i) {
-        if (enemies[i].hp <= 0) continue;
-        if (best < 0 || std::abs(enemies[i].x-x) < std::abs(enemies[best].x-x)) best = i;
+        if (enemies[i].hp <= 0 || !terrain().inView(i) || !terrain().canHit(from, i, 360)) continue;
+        if (best < 0 || distance(i) < distance(best)) best = i;
     }
     return best;
 }
@@ -131,7 +133,7 @@ class ElfArcher final : public Character {
     Vector2 skyOrigin{};
     float windLeft = 0;
     int pulsesLeft = 0;
-    struct WindTarget { float x = 0; int scheduled = 0; bool alive = false; };
+    struct WindTarget { float x = 0, feet = 0; int scheduled = 0; bool alive = false; };
     std::vector<WindTarget> boundEnemies;
 
     int stage = -1, attackFacing = 1, retreatFacing = 1;
@@ -151,7 +153,7 @@ class ElfArcher final : public Character {
         attackTime = comboTime = 0;
         attackFacing = p.facing;
         if (windLeft > 0) {
-            const int target = closestEnemy(enemies, p.position.x);
+            const int target = closestEnemy(enemies, p.position);
             if (target >= 0) attackFacing = enemies[target].x < p.position.x ? -1 : 1;
         }
         queued = false;
@@ -161,7 +163,7 @@ class ElfArcher final : public Character {
                       const Release& release, int damage, int facing,
                       bool fromAir, bool wind = false) {
         const bool boosted = windLeft > 0;
-        const int target = boosted ? closestEnemy(enemies, p.position.x) : -1;
+        const int target = boosted ? closestEnemy(enemies, p.position) : -1;
         if (target >= 0) facing = enemies[target].x < p.position.x ? -1 : 1;
         const float speed = ArrowSpeed*(boosted ? WindSpeed : 1);
         const float angle = fromAir ? AirShotAngle*DEG2RAD : 0.f;
@@ -180,10 +182,10 @@ class ElfArcher final : public Character {
         for (Arrow& arrow : arrows) {
             if (arrow.target >= 0) {
                 if (arrow.target >= int(enemies.size()) || enemies[arrow.target].hp <= 0)
-                    arrow.target = closestEnemy(enemies, arrow.tip.x);
+                    arrow.target = closestEnemy(enemies, arrow.tip);
                 if (arrow.target >= 0) {
                     const float dx = enemies[arrow.target].x-arrow.tip.x;
-                    const float dy = DeckY-EnemyHeight/2-arrow.tip.y;
+                    const float dy = terrain().enemyY(arrow.target)+FootOffset-EnemyHeight/2-arrow.tip.y;
                     const float distance = std::hypot(dx, dy);
                     if (distance > TimeEpsilon) {
                         const float scale = ArrowSpeed*WindSpeed/distance;
@@ -193,18 +195,16 @@ class ElfArcher final : public Character {
             }
             Vector2 end{arrow.tip.x + arrow.velocity.x*dt,
                         arrow.tip.y + (arrow.velocity.y + arrow.gravity*dt/2)*dt};
-            const bool hitsGround = end.y >= DeckY;
-            if (hitsGround) {
-                const float fraction = (DeckY - arrow.tip.y)/(end.y - arrow.tip.y);
-                end = {arrow.tip.x + (end.x - arrow.tip.x)*fraction, DeckY};
-            }
+            const bool hitsGround = terrain().hitsGround(arrow.sweepFrom, end);
             Enemy* nearest = nullptr;
             float firstHit = 1;
-            for (Enemy& e : enemies) {
+            for (size_t i = 0; i < enemies.size(); ++i) {
+                Enemy& e = enemies[i];
                 if (e.hp <= 0) continue;
+                const float feet = terrain().enemyY(i) + FootOffset;
                 float enter = 0, exit = firstHit;
                 if (!clipAxis(arrow.sweepFrom.x, end.x, e.x - EnemyHalfWidth, e.x + EnemyHalfWidth, enter, exit)
-                    || !clipAxis(arrow.sweepFrom.y, end.y, DeckY - EnemyHeight - ArrowRadius, DeckY + ArrowRadius, enter, exit)) continue;
+                    || !clipAxis(arrow.sweepFrom.y, end.y, feet - EnemyHeight - ArrowRadius, feet + ArrowRadius, enter, exit)) continue;
                 if (!nearest || enter < firstHit) {
                     firstHit = enter;
                     nearest = &e;
@@ -214,7 +214,9 @@ class ElfArcher final : public Character {
             arrow.tip = arrow.sweepFrom = end;
             arrow.velocity.y += arrow.gravity*dt;
             arrow.age += dt;
-            arrow.spent = nearest || hitsGround || end.x < -32 || end.x > WorldWidth+32 || end.y < -32;
+            const Rectangle view = terrain().view();
+            arrow.spent = nearest || hitsGround || end.x < view.x-32 || end.x > view.x+view.width+32
+                || end.y < view.y-32 || end.y > view.y+view.height+32;
         }
         arrows.erase(std::remove_if(arrows.begin(), arrows.end(), [](const Arrow& arrow) {
             return arrow.spent;
@@ -272,7 +274,9 @@ class ElfArcher final : public Character {
             Enemy& enemy = enemies[i];
             WindTarget& target = boundEnemies[i];
             if (enemy.hp <= 0) { target = {}; continue; }
+            if (!terrain().inView(i)) { target.alive = false; continue; }
             target.x = enemy.x;
+            target.feet = terrain().enemyY(i) + FootOffset;
             target.alive = true;
             // Schedule one pulse at a time. The arena handles numbers, time stop
             // and kills without triggering a global hit stop for each wind tick.
@@ -294,7 +298,7 @@ class ElfArcher final : public Character {
         const float age = WindDuration-windLeft;
         const int frame = int(age*14)%FrameCount;
         for (const WindTarget& target : boundEnemies)
-            if (target.alive) bind.draw(frame, 1, {target.x-body.width/2, DeckY-FootRow*SpriteScale, body.width, body.height});
+            if (target.alive) bind.draw(frame, 1, {target.x-body.width/2, target.feet-FootRow*SpriteScale, body.width, body.height});
         aura.draw(frame, 1, body);
         // Fly independently from the release point, including if the archer moves.
         if (age < .65f) {
@@ -330,10 +334,9 @@ class ElfArcher final : public Character {
             if (retreatTime <= 0 && !airborne && landTime <= 0) retreatAge = -1;
         }
         if (retreatTime > 0) {
-            constexpr float edgeInset = 17;
             const float step = std::min(retreatTime, dt);
             const float retreatX = p.position.x - retreatFacing*RetreatSpeed*step;
-            p.position.x = std::max(edgeInset, std::min(WorldWidth - edgeInset, retreatX));
+            p.position.x = terrain().reach(p.position, retreatX);
             retreatTime -= step;
         }
     }
@@ -439,7 +442,7 @@ public:
     }
 
     void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
-        const bool grounded = p.position.y >= GroundY;
+        const bool grounded = terrain().onGround(p);
         landTime = grounded && airborne ? LandTime : std::max(0.f, landTime - dt);
         airborne = !grounded;
         const bool canAttack = !p.staggered() && !p.blocking

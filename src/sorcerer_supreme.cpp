@@ -1,4 +1,5 @@
 #include "character.h"
+#include "terrain.h"
 #include <array>
 #include <cmath>
 #include <limits>
@@ -7,8 +8,9 @@
 namespace {
 constexpr float Scale = 0.375f, FootRow = 192, GroundOffset = 22;
 constexpr float DeckY = 264, WorldWidth = 640, SkullHeight = 32, SkullHalfWidth = 9;
-// Keep the caster below the controls panel and low enough to aim at skeletons on the pier.
-constexpr float FlightTop = 140, FlightBottom = DeckY - GroundOffset - 8;
+// DeckY and GroundY are the pier. Levels answer through terrain().
+constexpr float BindHeight = 130; // Reach of R above and below, in levels
+constexpr float FlightClearance = 8; // Between the feet and the ground. terrain() has the upper limit.
 constexpr float FlightSpeed = 110, SideMargin = 17;
 constexpr float KnockWindow=2.2f, HurtDuration=.22f, GroundY=DeckY-GroundOffset;
 constexpr int KnockDamage=16;
@@ -101,9 +103,11 @@ struct Blink {
     bool active() const { return time>=0; }
 };
 
-float distanceToEdge(float x, int dir) { return std::max(0.f, dir > 0 ? WorldWidth-x : x); }
-bool touches(const Enemy& e, float start, float end, float y, float radius) {
-    return e.hp > 0 && y+radius >= DeckY-SkullHeight && y-radius <= DeckY
+// Height of a standing caster's centre at this point
+float standHeight(Vector2 from) { return terrain().floorBelow(from)-GroundOffset; }
+bool touches(const Enemy& e, size_t index, float start, float end, float y, float radius) {
+    const float feet = terrain().enemyY(index)+GroundOffset;
+    return e.hp > 0 && y+radius >= feet-SkullHeight && y-radius <= feet
         && e.x+SkullHalfWidth >= std::min(start,end) && e.x-SkullHalfWidth <= std::max(start,end);
 }
 void damage(Enemy& e, int amount) { e.hp = std::max(0, e.hp-amount); }
@@ -184,7 +188,7 @@ void liveWire(Vector2 a,Vector2 b,float alpha,float width=1) {
     DrawLineEx(a,b,.85f*width,Fade(Glint,alpha));
 }
 
-void lightning(Vector2 a,Vector2 b,unsigned seed,float alpha) {
+void lightning(Vector2 a,Vector2 b,unsigned seed,float alpha,float floor=DeckY) {
     Vector2 prev=a;
     float dx=b.x-a.x,dy=b.y-a.y;
     float scale=3.4f/std::max(1.f,std::hypot(dx,dy));
@@ -192,14 +196,14 @@ void lightning(Vector2 a,Vector2 b,unsigned seed,float alpha) {
         float u=i/8.f;
         float offset=i==8?0:scale*arcNoise(seed+i);
         Vector2 point{a.x+dx*u-dy*offset,a.y+dy*u+dx*offset};
-        point.y=std::min(point.y,DeckY-1);
+        point.y=std::min(point.y,floor-1);
         liveWire(prev,point,alpha);
         if(i==3 || i==6) {
             float sign=offset>0?1.f:-1.f;
             Vector2 fork{point.x-dy*scale*sign+dx*.09f,point.y+dx*scale*sign+dy*.09f};
-            fork.y=std::min(fork.y,DeckY-1);
+            fork.y=std::min(fork.y,floor-1);
             liveWire(point,fork,alpha*.86f,.62f);
-            liveWire(fork,{fork.x+dx*.19f,std::min(fork.y+dy*.19f,DeckY-1)},alpha*.75f,.45f);
+            liveWire(fork,{fork.x+dx*.19f,std::min(fork.y+dy*.19f,floor-1)},alpha*.75f,.45f);
         }
         prev=point;
     }
@@ -425,7 +429,7 @@ class SorcererSupreme final : public Character {
     float hurtAge=HurtDuration, fallAge=-1, fallDuration=0;
     std::array<std::vector<Flake>,2> ashes;
     bool dying=false, airDeath=false;
-    float deathY=GroundY;
+    float deathY=GroundY, restY=GroundY; // From where to where the body falls
     Sheet healArt{"sorcerer_supreme_heal",12,3};
     float healCast=-1, pulseAge=-1;
     Vector2 pulseCenter{};
@@ -451,7 +455,7 @@ class SorcererSupreme final : public Character {
         Vector2 position;
         float verticalSpeed;
         int facing;
-        bool dodging;
+        bool dodging, grounded;
     } lastMotion{};
     bool haveMotion = false;
 
@@ -475,7 +479,7 @@ class SorcererSupreme final : public Character {
             p.verticalSpeed=0;
             if (!counter.hit && counter.source<enemies.size()) {
                 Enemy& attacker=enemies[counter.source];
-                counter.target.x=attacker.x;
+                counter.target={attacker.x,terrain().enemyY(counter.source)+5};
                 if (defenseTime>=ReturnImpact) {
                     counter.hit=true;
                     if (attacker.hp>0) damage(attacker,counter.damage);
@@ -521,7 +525,7 @@ class SorcererSupreme final : public Character {
         if (defense==Defense::Recover) frame=3-std::min(3,int(defenseTime/MissRecovery*4));
         // Columns follow the normal stride. Rows 0-3 raise/lower the arms, row 4 holds.
         if (flying) flightGuard.draw(frame,p.facing,sprite);
-        else if (p.position.y<DeckY-GroundOffset) airGuardArt.draw(frame,p.facing,sprite);
+        else if (!terrain().onGround(p)) airGuardArt.draw(frame,p.facing,sprite);
         else if (walking && defense!=Defense::Return)
             guardWalkArt.draw(walkFrame(),p.facing,sprite,std::min(frame,4));
         else guardArt.draw(frame,p.facing,sprite);
@@ -561,11 +565,12 @@ class SorcererSupreme final : public Character {
 
     void beginBlink(const Player& p,float dt) {
         blink.dir=p.facing;
-        blink.start=haveMotion?lastMotion.position.x:std::max(SideMargin,std::min(WorldWidth-SideMargin,p.position.x-320*p.facing*dt));
+        blink.start=haveMotion?lastMotion.position.x:terrain().reach(p.position,p.position.x-320*p.facing*dt);
         blink.y=haveMotion?lastMotion.position.y:p.position.y;
-        if (p.verticalSpeed<0 && blink.y>=DeckY-GroundOffset) blink.y=p.position.y;
-        blink.airborne=blink.y<DeckY-GroundOffset || p.verticalSpeed<0;
-        blink.end=std::max(SideMargin,std::min(WorldWidth-SideMargin,blink.start+blink.dir*BlinkDistance));
+        const bool stood=haveMotion?lastMotion.grounded:terrain().onGround(p);
+        if (p.verticalSpeed<0 && stood) blink.y=p.position.y;
+        blink.airborne=!stood || p.verticalSpeed<0;
+        blink.end=terrain().reach({blink.start,blink.y},blink.start+blink.dir*BlinkDistance);
         float inset=std::min(18.f,std::abs(blink.end-blink.start)*.2f);
         blink.entry=blink.start+blink.dir*inset;
         blink.exit=blink.end-blink.dir*inset;
@@ -643,10 +648,11 @@ class SorcererSupreme final : public Character {
         float step=FlightSpeed*dt*(p.blocking ? .5f : 1.f);
         if (dx && dy) step*=.70710678f;
         if (haveMotion)
-            p.position.x=std::max(SideMargin,std::min(WorldWidth-SideMargin,from.x+dx*step));
+            p.position.x=terrain().reach(from,from.x+dx*step);
         p.verticalSpeed=0;
-        if (from.y>FlightBottom) p.position.y=std::max(FlightBottom,from.y-step);
-        else p.position.y=std::max(FlightTop,std::min(FlightBottom,from.y+dy*step));
+        const float bottom=standHeight(from)-FlightClearance;
+        if (from.y>bottom) p.position.y=std::max(bottom,from.y-step);
+        else p.position.y=std::max(terrain().flightTop(),std::min(bottom,from.y+dy*step));
         if (dt>0) gliding=p.position.x!=from.x;
     }
 
@@ -657,13 +663,14 @@ class SorcererSupreme final : public Character {
         if(previous<EyeOpen && eyeAge>=EyeOpen) {
             p.timeStop={StopDuration,drawStoppedWorld,drawSpirit,p.position.x};
             p.skills[Ultimate].start(EyeCooldown);
-            for(Enemy& e:enemies) if(e.hp>0) damage(e,EyeDamage);
+            for(size_t i=0;i<enemies.size();i++)
+                if(enemies[i].hp>0 && terrain().inView(i)) damage(enemies[i],EyeDamage);
         }
         if(eyeAge>=EyeCast) eyeAge=-1;
     }
 
     void drawEyeCast(const Player& p,Rectangle sprite) const {
-        int row=flying?2:(p.position.y<GroundY?1:0);
+        int row=flying?2:(terrain().onGround(p)?0:1);
         int pose=std::min(11,int(eyeAge*12/EyeCast));
         healArt.draw(pose,p.facing,sprite,row);
         Vector2 stone{p.position.x+p.facing*6,p.position.y-3};
@@ -696,7 +703,7 @@ class SorcererSupreme final : public Character {
         for(size_t i=0;i<enemies.size();i++) {
             const Enemy& e=enemies[i];
             float ahead=(e.x-p.position.x)*bindDir;
-            if(e.hp>0 && e.platform==0 && ahead>=0 && ahead<=BindReach) locks.push_back(i);
+            if(e.hp>0 && e.platform==0 && ahead>=0 && ahead<=BindReach && terrain().canHit(p.position,i,BindHeight)) locks.push_back(i);
         }
         std::stable_sort(locks.begin(),locks.end(),[&](size_t a,size_t b){
             return (enemies[a].x-enemies[b].x)*bindDir<0;
@@ -730,7 +737,7 @@ class SorcererSupreme final : public Character {
     void drawBindCast(const Player& p,Rectangle sprite) const {
         // Gather with both hands, lift, snap forward, then pull the bands taut.
         int i=std::min(15,int(bindAge*16/BindCast));
-        int row=flying?2:(p.position.y<GroundY?1:0);
+        int row=flying?2:(terrain().onGround(p)?0:1);
         if(i<3) (flying?flightGuard:row?airGuardArt:guardArt).draw(i,bindDir,sprite);
         else if(i<8) healArt.draw(i-1,bindDir,sprite,row);
         else (flying?airThird:third).draw(i-5,bindDir,sprite,flying?0:row);
@@ -738,7 +745,7 @@ class SorcererSupreme final : public Character {
         Vector2 palm{p.position.x+19*bindDir,p.position.y-4-9*std::sin(PI*fraction(u))};
         for(int side:{-1,1}) {
             Vector2 start{palm.x-bindDir*(9+12*ease(u)),palm.y+side*15};
-            lightning(start,palm,unsigned(bindAge*20)*37+side,alpha);
+            lightning(start,palm,unsigned(bindAge*20)*37+side,alpha,terrain().floorBelow(p.position));
         }
         crimsonSeal(palm,(8+6*ease(u))*alpha,u*2.8f,alpha,false);
         for(int j=0;j<16;j++) {
@@ -834,10 +841,9 @@ class SorcererSupreme final : public Character {
         if (flying || !haveMotion) return; // Only non-flight casts lock movement.
         p.position.x = lastMotion.position.x;
         p.facing = lastMotion.facing;
-        const float ground = DeckY - GroundOffset;
-        if (lastMotion.position.y >= ground) {
-            p.position.y = ground;
-            p.verticalSpeed = 0;
+        const float ground = standHeight(lastMotion.position);
+        if (lastMotion.grounded) {
+            if (p.verticalSpeed < 0) terrain().cancelJump(p); // No jumping out of a cast
         } else if (IsKeyDown(KEY_S)) {
             // Ignore fast-fall input; an airborne cast still follows normal gravity.
             p.verticalSpeed = lastMotion.verticalSpeed + 510.f*dt;
@@ -848,7 +854,7 @@ class SorcererSupreme final : public Character {
 
     Vector2 origin(const Player& p) const {
         const float x[] = {17,18,8}, y[] = {0,-3,0};
-        return {std::max(0.f,std::min(WorldWidth,p.position.x+castDir*x[stage])), p.position.y+y[stage]};
+        return {p.position.x+castDir*std::min(x[stage],terrain().edgeDistance(p.position,castDir)), p.position.y+y[stage]};
     }
     void begin(const Player& p) {
         stage = nextStage;
@@ -877,12 +883,13 @@ class SorcererSupreme final : public Character {
     }
     void advanceMissiles(std::vector<Enemy>& enemies, float dt) {
         for (Missile& m : missiles) {
-            float travel = std::min(m.remaining,std::min(MissileSpeed*dt,distanceToEdge(m.tip.x,m.dir)));
+            float travel = std::min(m.remaining,std::min(MissileSpeed*dt,terrain().edgeDistance(m.tip,m.dir)));
             float end = m.tip.x+m.dir*travel;
             Enemy* nearest = nullptr;
             float best = std::numeric_limits<float>::max();
-            for (Enemy& e : enemies) {
-                if (!touches(e,m.sweepFrom,end,m.tip.y,2)) continue;
+            for (size_t i=0;i<enemies.size();i++) {
+                Enemy& e = enemies[i];
+                if (!touches(e,i,m.sweepFrom,end,m.tip.y,2)) continue;
                 float along = (e.x-m.sweepFrom)*m.dir;
                 if (along<best) { best=along; nearest=&e; }
             }
@@ -896,7 +903,7 @@ class SorcererSupreme final : public Character {
             m.sweepFrom=end;
             m.age+=dt;
             m.remaining-=travel;
-            if (distanceToEdge(end,m.dir)<.01f) m.remaining=0;
+            if (terrain().edgeDistance(m.tip,m.dir)<.01f) m.remaining=0;
             m.trailTime+=dt;
             if (m.trailTime>=.025f) {
                 burst({end-m.dir*8,m.tip.y},-m.dir,2,28);
@@ -908,10 +915,10 @@ class SorcererSupreme final : public Character {
     void advanceBeam(const Player& p, std::vector<Enemy>& enemies, float dt) {
         if (beam.time<=0) return;
         Vector2 at=origin(p);
-        float end=at.x+castDir*std::min(BeamRange,distanceToEdge(at.x,castDir));
+        float end=at.x+castDir*std::min(BeamRange,terrain().edgeDistance(at,castDir));
         beam.struck.resize(enemies.size(),false);
         for (size_t i=0;i<enemies.size();i++) {
-            if (beam.struck[i] || !touches(enemies[i],p.position.x,end,at.y,3)) continue;
+            if (beam.struck[i] || !touches(enemies[i],i,p.position.x,end,at.y,3)) continue;
             beam.struck[i]=true;
             damage(enemies[i],Casts[2].damage);
             burst({enemies[i].x,at.y},castDir,16,85);
@@ -935,7 +942,7 @@ class SorcererSupreme final : public Character {
         flying=gliding=walking=false;
         flightHits.clear();
         fallAge=0;
-        fallDuration=std::sqrt(2*std::max(0.f,GroundY-lastMotion.position.y)/510.f);
+        fallDuration=std::sqrt(2*std::max(0.f,standHeight(lastMotion.position)-lastMotion.position.y)/510.f);
         setDefense(Defense::Idle);
     }
 
@@ -952,8 +959,9 @@ class SorcererSupreme final : public Character {
         p.verticalSpeed=(fallAge==0?0:lastMotion.verticalSpeed)+510*dt;
         p.position.y+=p.verticalSpeed*dt;
         fallAge+=dt;
-        if (p.position.y>=GroundY) {
-            p.position.y=GroundY;
+        const float ground=standHeight(lastMotion.position);
+        if (p.position.y>=ground || terrain().caughtOnEdge()) {
+            p.position.y=std::min(p.position.y,ground);
             p.verticalSpeed=0;
             fallAge=-1;
             hurtAge=HurtDuration;
@@ -962,7 +970,7 @@ class SorcererSupreme final : public Character {
 
     float deathHeight(float time) const {
         float t=fraction(time/1.05f);
-        return deathY+(GroundY-deathY)*t*t;
+        return deathY+(restY-deathY)*t*t;
     }
     float ashStart() const { return airDeath?.14f:Collapse.back().start+.15f; }
     float ashDuration() const { return airDeath?.87f:1.05f; }
@@ -995,7 +1003,7 @@ class SorcererSupreme final : public Character {
         float centerX=p.position.x;
         if (!airDeath) {
             while (pose+1<int(Collapse.size()) && p.deadTime>=Collapse[pose+1].start) ++pose;
-            float room=std::max(0.f,distanceToEdge(centerX,p.facing)-64*Scale);
+            float room=std::max(0.f,terrain().edgeDistance(p.position,p.facing)-64*Scale);
             float shift=p.facing*std::min(room,Collapse[pose].forward*Scale);
             centerX+=shift;
             sprite.x+=shift;
@@ -1094,8 +1102,9 @@ public:
             // hands so even a point-blank sword strike visibly travels into it.
             float reach=std::min(16.f,std::abs(contact.x-p.position.x));
             counter.entry={p.position.x+reach*p.facing,contact.y};
-            counter.target={source.x,DeckY-17};
-            counter.exit={std::max(3.f,std::min(WorldWidth-3,source.x-source.facing*24)),counter.target.y};
+            counter.target={source.x,terrain().enemyY(attack.source)+5};
+            const Rectangle view=terrain().view();
+            counter.exit={std::max(view.x+3,std::min(view.x+view.width-3,source.x-source.facing*24)),counter.target.y};
             burst(counter.entry,p.facing,9,48);
             burst(counter.exit,source.facing,7,44);
         }
@@ -1107,7 +1116,8 @@ public:
         if (!dying) {
             dying=true;
             deathY=haveMotion?lastMotion.position.y:p.position.y;
-            airDeath=deathY<GroundY;
+            restY=terrain().caughtOnEdge()?deathY:standHeight({p.position.x,deathY});
+            airDeath=deathY<restY;
         }
         p.position.y=deathHeight(p.deadTime);
         p.verticalSpeed=0;
@@ -1118,6 +1128,8 @@ public:
     }
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
+        // In a level, walls and conveyor belts also move the player between two updates.
+        if (haveMotion) lastMotion.position={terrain().previousX(lastMotion.position.x),terrain().previousY(lastMotion.position.y)};
         impactAge+=dt;
         idleTime=std::fmod(idleTime+dt,2.f);
         bindMiss=std::max(0.f,bindMiss-dt);
@@ -1134,7 +1146,7 @@ public:
         seenHits = p.hurtHits;
         if (fallAge>=0) {
             fallUncontrolled(p,dt);
-            lastMotion={p.position,p.verticalSpeed,p.facing,false};
+            lastMotion={p.position,p.verticalSpeed,p.facing,false,terrain().onGround(p)};
             previousHP=p.hp;
             advanceClosing(dt);
             advanceEffects(p,enemies,dt);
@@ -1177,12 +1189,12 @@ public:
         }
         // Stop stepping at the arena edges and keep the current foot planted during hit stop.
         if (dt>0) {
-            walking=!flying && !blinking && !casting && !p.dodging() && !p.staggered() && p.position.y>=DeckY-GroundOffset
+            walking=!flying && !blinking && !casting && !p.dodging() && !p.staggered() && terrain().onGround(p)
                 && (IsKeyDown(KEY_D)!=IsKeyDown(KEY_A)) && (!haveMotion || p.position.x!=lastMotion.position.x);
             // Keep the same stride phase when raising the shield mid-step.
             walkTime=walking?std::fmod(walkTime+dt/(p.blocking?.68f:.50f),1.f):0;
         }
-        lastMotion = {p.position,p.verticalSpeed,p.facing,p.dodging()};
+        lastMotion = {p.position,p.verticalSpeed,p.facing,p.dodging(),terrain().onGround(p)};
         haveMotion = true;
         if (guarding || p.blocking || blinking || p.dodging()) {
             stage=-1;
@@ -1230,13 +1242,14 @@ public:
                          std::round((p.position.y+GroundOffset-FootRow*Scale)*3)/3,256*Scale,256*Scale};
         if (p.hp<=0) {
             if (dying) drawDeath(p,sprite);
-            else drawReaction(0,p.position.y<GroundY?3:4,p.facing,sprite);
+            else drawReaction(0,terrain().onGround(p)?4:3,p.facing,sprite);
             drawImpactSparks();
             return;
         }
         drawHealingField(p);
         if(bindMiss>0) {
-            int x=int(std::max(2.f,std::min(WorldWidth-62,p.position.x-30)));
+            const Rectangle view=terrain().view();
+            int x=int(std::max(view.x+2,std::min(view.x+view.width-62,p.position.x-30)));
             int y=int(p.position.y-43);
             DrawText("NO TARGET",x+1,y+1,10,Fade(Wine,ease(bindMiss/.2f)));
             DrawText("NO TARGET",x,y,10,Fade(Glint,ease(bindMiss/.2f)));
@@ -1244,17 +1257,17 @@ public:
         drawPortals(closing);
         drawPortals(blink);
         if (impactAge==0)
-            drawReaction(0,flying?2:(p.position.y<GroundY?1:0),p.facing,sprite);
+            drawReaction(0,flying?2:(terrain().onGround(p)?0:1),p.facing,sprite);
         else if (fallAge>=0)
             drawReaction(std::min(7,int(fallAge*8/std::max(.01f,fallDuration))),3,p.facing,sprite);
         else if (blink.active()) drawBlinkSprite(sprite);
         else if (defense!=Defense::Idle && p.hp>0) drawDefense(p,sprite);
         else if (hurtAge<HurtDuration && p.staggered())
-            drawReaction(std::min(7,int(hurtAge*8/HurtDuration)),flying?2:(p.position.y<GroundY?1:0),p.facing,sprite);
+            drawReaction(std::min(7,int(hurtAge*8/HurtDuration)),flying?2:(terrain().onGround(p)?0:1),p.facing,sprite);
         else if (eyeAge>=0) drawEyeCast(p,sprite);
         else if (bindAge>=0) drawBindCast(p,sprite);
         else if (healCast>=0) {
-            int row=flying?2:(p.position.y<DeckY-GroundOffset?1:0);
+            int row=flying?2:(terrain().onGround(p)?0:1);
             healArt.draw(std::min(11,int(healCast*12/HealDuration)),p.facing,sprite,row);
         }
         else if (stage>=0) {
@@ -1264,7 +1277,7 @@ public:
             const float recoveryStart=c.frames*c.frameTime;
             int index=castTime<recoveryStart ? int(castTime/c.frameTime)
                 : c.frames+int((pose.frames-c.frames)*fraction((castTime-recoveryStart)/c.recovery));
-            pose.draw(std::min(index,pose.frames-1),castDir,sprite,!flying && p.position.y<GroundY?1:0);
+            pose.draw(std::min(index,pose.frames-1),castDir,sprite,!flying && !terrain().onGround(p)?1:0);
             Vector2 at=origin(p);
             if (!released || beam.time>0) {
                 float charge=std::min(1.f,castTime/(c.frameTime*c.releaseFrame));
@@ -1272,7 +1285,7 @@ public:
                 sealArt.draw(int(castTime*42)%8,castDir,{at.x-size/2,at.y-size/2,size,size});
             }
             if (beam.time>0) {
-                float length=std::min(BeamRange,distanceToEdge(at.x,castDir));
+                float length=std::min(BeamRange,terrain().edgeDistance(at,castDir));
                 float height=19*std::min(1.f,beam.time/.035f);
                 beamArt.draw(std::min(beamArt.frames-1,int(beam.visualAge*beamArt.frames/.12f)),castDir,
                     {castDir>0?at.x:at.x-length,at.y-height/2,length,height});
@@ -1283,7 +1296,7 @@ public:
             sprite.y+=std::sin(idleTime*2*PI)*1.25f;
             pose.draw(int(idleTime*8)%8,p.facing,sprite);
         } else if (walking) walk.draw(walkFrame(),p.facing,sprite);
-        else if (p.position.y<GroundY) {
+        else if (!terrain().onGround(p)) {
             // Follow the jump arc even when the player accelerates descent.
             float phase=fraction((p.verticalSpeed+222.f)/444.f);
             air.draw(std::min(air.frames-1,int(phase*air.frames)),p.facing,sprite);
