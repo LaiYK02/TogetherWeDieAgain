@@ -189,7 +189,7 @@ CharacterScreen::Result CharacterScreen::frame(float dt) {
     }
     if (chosen() && GuiButton({20, 700, 340, 44}, "#77# Reload picture")) open(current.id);
     DrawText("IMPORT", 20, 776, 22, gold);
-    DrawText("Drop a .png on this window.\n\n768 x 768, clear background.\nOne animation per row,\nframes start at the left.", 20, 808, 20, RAYWHITE);
+    DrawText("Drop a .png on this window.\n(F11: smaller window)\n\n768 x 768, clear background.\nOne animation per row,\nframes start at the left.", 20, 808, 20, RAYWHITE);
 
     if (hero) drawHero(); else drawSheet();
     if (chosen()) drawProperties();

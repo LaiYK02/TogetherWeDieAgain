@@ -4,6 +4,19 @@
 #include "rlgl.h"
 #include <algorithm>
 
+namespace {
+// Full screen covers every other window, so no file could be dragged in from a folder
+void switchWindowSize() {
+    const int monitor = GetCurrentMonitor();
+    ToggleBorderlessWindowed();
+    if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) return;
+    const Vector2 corner = GetMonitorPosition(monitor);
+    const int full = GetMonitorWidth(monitor), width = full*2/3, height = width*9/16;
+    SetWindowSize(width, height);           // At the right, with room for a folder at the left
+    SetWindowPosition(int(corner.x) + full - width - 10, int(corner.y) + (GetMonitorHeight(monitor) - height)/2);
+}
+}
+
 bool runScreen(const std::function<bool(float dt)>& frame, const std::function<bool()>& mayClose) {
     constexpr int ScreenW = 1920, ScreenH = 1080;
     RenderTexture2D canvas = LoadRenderTexture(ScreenW, ScreenH);
@@ -16,6 +29,7 @@ bool runScreen(const std::function<bool(float dt)>& frame, const std::function<b
     bool closed = false;
     for (bool done = false; !done;) {
         if (WindowShouldClose() && mayClose()) { closed = true; break; }
+        if (IsKeyPressed(KEY_F11)) switchWindowSize();
         // Map the mouse back onto the canvas, so buttons are clicked where they are drawn
         const float scale = std::min(GetScreenWidth()/float(ScreenW), GetScreenHeight()/float(ScreenH));
         const float offsetX = (GetScreenWidth() - ScreenW*scale)/2, offsetY = (GetScreenHeight() - ScreenH*scale)/2;

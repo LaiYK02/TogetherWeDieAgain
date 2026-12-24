@@ -577,7 +577,7 @@ class Editor {
         if (!levels.empty()) GuiListView({20, 836, 360, 188}, names.c_str(), &scroll, &picked);
         if (picked != current && picked >= 0 && sure("open " + levels[picked])) open(levels[picked]);
 
-        const char* hint = "LMB use tool | RMB erase | Wheel zoom | WASD or middle drag to move | Ctrl+S save | Ctrl+Z undo";
+        const char* hint = "LMB use tool | RMB erase | Wheel zoom | WASD or middle drag to move | Ctrl+S save | Ctrl+Z undo | F11 window";
         DrawText(hint, ScreenW - 20 - MeasureText(hint, 20), ScreenH - 32, 20, GetColor(0xa5b9b4ff));
         DrawText(TextFormat("%s%s", dirty ? "* " : "", status.c_str()), 20, ScreenH - 32, 20, bad ? GetColor(0xff9a8aff) : RAYWHITE);
         return back;
