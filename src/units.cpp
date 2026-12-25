@@ -185,6 +185,7 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
         if (a.hurtAge >= 0 && (a.hurtAge += dt) >= HurtTime) a.hurtAge = -1;
         a.idle += dt;
         a.moving = a.talking = false;
+        float walkStep = dt;
         const float dx = player.x - a.body.position.x;
         if (a.deadAge < 0) {
             if (a.unit.kind == UnitKind::Npc) {     // Turns to the player and talks
@@ -193,6 +194,7 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
             } else {
                 const bool held = a.effect.remaining > 0 && a.effect.speed == 0;
                 const float own = advanceEffect(a, dt);
+                walkStep = own; // Match the pier's slow, without slowing gravity or knockback.
                 a.forcedTime = std::max(0.f, a.forcedTime - dt);
                 if (held || a.forcedTime > 0) a.push = a.speed = 0;
                 if (a.forcedTime > 0) a.attackAge = -1;
@@ -200,10 +202,10 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
             }
         }
         if (a.unit.kind != UnitKind::Npc) index++;
-        a.walk = a.moving ? a.walk + dt : 0;
+        a.walk = a.moving ? a.walk + walkStep : 0;
         a.body.verticalSpeed += level.pull()*dt;
         if (a.body.grounded) a.ground = groundPhysics(level, set, a.body);
-        const float walk = a.moving && dt > 0 ? std::min(unitStat(a.unit, &Unit::speed)*a.ground.speed/100, std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
+        const float walk = a.moving && dt > 0 ? std::min(unitStat(a.unit, &Unit::speed)*a.ground.speed/100*(walkStep/dt), std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
         a.speed = approachSpeed(a.speed, a.facing*walk, a.ground.friction, dt);
         moveBody(level, set, a.body, (a.speed + a.push + (a.body.grounded ? a.ground.push : 0))*dt, a.body.verticalSpeed*dt, false);
         if (a.body.hitWall) a.speed = 0;
