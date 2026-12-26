@@ -68,6 +68,7 @@
 ********************************************************************************************/
 
 #include "character.h"
+#include "skeleton_art.h"
 #include "audio.h"
 #include "hero_rules.h"
 #include "hero_select.h"
@@ -192,7 +193,10 @@ constexpr float ShakeTime=0.2f, ShakeSize=4;            // Then the screen shake
 constexpr float FlashTime=0.12f, CorpseTime=0.35f;      // White flash; how long a killed enemy stays visible
 constexpr float KnockSpeed=160, KnockDrag=10;           // Pushes an enemy about 16 pixels
 constexpr float WaveTime=0.32f, NumberTime=0.8f;
-struct Reaction { float age=10, push=0; };              // One per enemy; age = time since it was hit
+struct Reaction {
+    float age=10, push=0;
+    float idle=0, distance=0, recovery=-1;
+};
 struct Wave { Vector2 pos; int dir; float age; };
 struct Spark { Vector2 pos, velocity; float life, maxLife; bool dust; };
 struct DamageNumber { Vector2 pos, velocity; int value; float age; };
@@ -323,6 +327,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
     };
     for(size_t index=0;index<a.enemies.size();++index) {
         Enemy& e=a.enemies[index];
+        Reaction& motion=a.impact.reactions[index];
         if(e.hp<=0) {
             if(frozen) continue;
             e.effect={};
@@ -330,6 +335,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             e.deadTime+=dt;
             if(e.deadTime>=RespawnTime) {
                 e.hp=EnemyMaxHp; e.deadTime=0; e.windup=0;
+                motion={};
                 e.cooldown=0.5f;    // Does not attack the moment it appears
             }
             continue;
@@ -358,7 +364,14 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             if(e.effect.remaining<=0) e.effect={};
             if(e.effect.speed==0) continue;
         }
-        if(frozen) continue;
+        if(frozen || enemyStep<=0) continue;
+        motion.idle+=enemyStep;
+        if(motion.recovery>=0) {
+            motion.recovery+=enemyStep;
+            if(motion.recovery>=SkeletonArt::Recovery) motion.recovery=-1;
+        }
+        const float walked=motion.distance;
+        motion.distance=0;
         if(e.forcedMoveTime>0) { e.windup=0; continue; }
         e.cooldown=std::max(0.f,e.cooldown-enemyStep);
         if(!sees(e,p,PierLayer)) { e.windup=0; continue; }
@@ -381,9 +394,16 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
             } else if(guard!=GuardResult::Intercepted && std::abs(dx)<=33 && std::abs(p.position.y-RestY)<20)
                 hitPlayer(12,guard,{p.position.x-7*e.facing,bound(Deck-17.f,p.position.y-10,p.position.y+10)});
             e.cooldown=e.archer?1.35f:0.88f;
+            motion.recovery=0;
         } else if(!e.archer && std::abs(dx)>26) {
+            float old=e.x;
             e.x=bound(e.x+e.facing*std::min(40*enemyStep,std::abs(dx)-26),Left,Right);
-        } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
+            if(e.x!=old) motion.distance=walked+std::abs(e.x-old);
+        } else if(e.archer && motion.recovery<0 && e.cooldown>0 && std::abs(dx)<SkeletonArt::RetreatRange) {
+            float old=e.x;
+            e.x=bound(e.x-e.facing*std::min(40*enemyStep,SkeletonArt::RetreatRange-std::abs(dx)),Left,Right);
+            if(e.x!=old) motion.distance=walked+std::abs(e.x-old);
+        } else if(e.cooldown<=0 && !p.dodging()) e.windup=SkeletonArt::windup(e.archer);
     }
     if(frozen) {
         if(p.timeStop.advance(dt)) {
@@ -658,30 +678,6 @@ void tickSkills(Player& p,float step,float dt) {
     }
 }
 
-struct SkeletonArt {
-    Texture2D frames[2][2]{}, white[2][2]{};    // white: silhouettes for the hit flash
-    bool load(){
-        const char* names[]={"swordsman","archer"};
-        const char* poses[]={"ready","attack"};
-        bool ok=true;
-        for(int i=0;i<2;i++) for(int j=0;j<2;j++) {
-            std::string path=std::string(GetApplicationDirectory())+"resources/skeletons/"+names[i]+"_"+poses[j]+".png";
-            Image image=LoadImage(path.c_str());
-            frames[i][j]=LoadTextureFromImage(image);
-            ImageFormat(&image,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-            Color* pixels=static_cast<Color*>(image.data);
-            for(int k=0;pixels && k<image.width*image.height;k++) pixels[k].r=pixels[k].g=pixels[k].b=255;
-            white[i][j]=LoadTextureFromImage(image);
-            UnloadImage(image);
-            ok=ok && frames[i][j].width==256 && frames[i][j].height==256;
-        }
-        return ok;
-    }
-    void unload(){ 
-        for(auto& pair:frames) for(auto& t:pair) if(t.id) UnloadTexture(t);
-        for(auto& pair:white) for(auto& t:pair) if(t.id) UnloadTexture(t);
-    }
-};
 
 void render(const Arena& a,const Character& hero,const SkeletonArt& art,float time) {
     scenery(time); pier();
@@ -689,20 +685,24 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
     if(stop.background) stop.background(float(stop.remaining));
     for(size_t i=0;i<a.enemies.size();i++) {
         const Enemy& e=a.enemies[i];
-        float age=a.impact.reactions[i].age;
-        if(e.hp<=0 && age>=CorpseTime) continue;
-        DrawEllipse(int(e.x),Deck-1,12,2,ink(0x735957));
-        const Texture2D& frame=art.frames[e.archer][e.windup>0];
+        const Reaction& motion=a.impact.reactions[i];
+        float age=motion.age, death=e.hp<=0?e.deadTime:-1;
+        if(death>=SkeletonArt::DeathTime+CorpseTime) continue;
+        float alpha=1-std::max(0.f,death-SkeletonArt::DeathTime)/CorpseTime;
+        DrawEllipse(int(e.x),Deck-1,12,2,Fade(ink(0x735957),alpha));
+        const Texture2D& frame=art.frames[e.archer];
         // Squashed by the blow, then wobbles back to shape around its feet
-        float squash=age<0.6f && stop.remaining<=0?0.38f*std::exp(-8*age)*std::cos(32*age):0;
+        float squash=death<0 && age<0.6f && stop.remaining<=0?0.38f*std::exp(-8*age)*std::cos(32*age):0;
         float sx=1-squash, sy=1+squash*0.7f;
-        Rectangle source{0,0,e.facing<0?256.f:-256.f,256}, dest{std::round(e.x)-32*sx,Deck-48*sy,64*sx,64*sy};
-        float alpha=e.hp>0?1:1-age/CorpseTime;
+        float strike=SkeletonArt::windup(e.archer);
+        float attack=e.windup>0?strike-e.windup:motion.recovery>=0?strike+motion.recovery:-1;
+        Rectangle source=SkeletonArt::pose(e.archer,e.facing,motion.idle,motion.distance,attack,death);
+        Rectangle dest{std::round(e.x)-32*sx,Deck-48*sy,64*sx,64*sy};
         DrawTexturePro(frame,source,dest,{0,0},0,Fade(WHITE,alpha));
-        if(age<FlashTime) DrawTexturePro(art.white[e.archer][e.windup>0],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
+        if(age<FlashTime) DrawTexturePro(art.white[e.archer],source,dest,{0,0},0,Fade(WHITE,alpha*(1-age/FlashTime)));
         if(e.hp>0 && e.effect.draw) e.effect.draw(e.x,e.effect.remaining);
         if(e.hp>0 && stop.spirit)
-            stop.spirit(float(stop.remaining),frame,art.white[e.archer][e.windup>0],source,dest,
+            stop.spirit(float(stop.remaining),frame,art.white[e.archer],source,dest,
                         e.storedDamage,e.x-stop.casterX);
         if(e.hp>0 && e.hp<EnemyMaxHp) meter(int(e.x)-12,Deck-38,24,3,e.hp*100.f/EnemyMaxHp,0xe08a78,0x5b4752);
     }

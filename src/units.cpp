@@ -11,11 +11,11 @@ const char* const unitNames[] = {"swordsman", "archer", "npc"};
 namespace {
 // The same numbers as the enemies of main.cpp. What can be changed in the editor is in unitFields (level.cpp).
 constexpr float SightHeight = 50, SwordStop = 26, SwordReach = 33, BowReach = 19;
-constexpr float SwordWindup = .34f, BowWindup = .55f, ArrowSpeed = 170;
+constexpr float ArrowSpeed = 170;
 constexpr float KnockSpeed = 160, KnockDrag = 10, SpikePause = .8f;     // SpikePause: the same as for the player
-constexpr float Recover = .25f, HurtTime = .3f, FadeTime = .35f, NumberTime = .8f, TalkDistance = 60;
+constexpr float Recover = SkeletonArt::Recovery, HurtTime = .3f, FadeTime = .35f, NumberTime = .8f, TalkDistance = 60;
 
-float windupOf(const Unit& unit) { return unit.kind == UnitKind::Archer ? BowWindup : SwordWindup; }
+float windupOf(const Unit& unit) { return SkeletonArt::windup(unit.kind == UnitKind::Archer); }
 TileKind kindUnder(const Level& level, const TileSet& set, float x, float y) {
     return kindAt(level, set, int(std::floor(x/TileSize)), int(std::floor(y/TileSize)));
 }
@@ -47,17 +47,10 @@ bool safeStep(const Level& level, const TileSet& set, Vector2 p, int dir) {
 }
 
 UnitArt::UnitArt() {
-    const char* names[] = {"swordsman", "archer"};
-    const char* poses[] = {"ready", "attack"};
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++)
-    {
-        skeletons[i][j] = LoadTexture((std::string(GetApplicationDirectory()) + "resources/skeletons/" + names[i] + "_" + poses[j] + ".png").c_str());
-        silhouettes[i][j] = silhouette(skeletons[i][j]);
-    }
+    skeletons.load();
 }
 UnitArt::~UnitArt() {
-    for (auto& pair : skeletons) for (Texture2D& t : pair) if (t.id) UnloadTexture(t);
-    for (auto& pair : silhouettes) for (Texture2D& t : pair) if (t.id) UnloadTexture(t);
+    skeletons.unload();
     forgetLooks();
 }
 void UnitArt::forgetLooks() {
@@ -66,7 +59,7 @@ void UnitArt::forgetLooks() {
     for (auto& entry : lookSilhouettes) if (entry.second.id) UnloadTexture(entry.second);
     lookSilhouettes.clear();
 }
-UnitArt::Pictures UnitArt::pictures(const Unit& unit, SheetRow row, int frame, Vector2 p, int facing, bool attacking) {
+UnitArt::Pictures UnitArt::pictures(const Unit& unit, SheetRow row, int frame, Vector2 p, int facing, Rectangle source) {
     Pictures out{};
     if (const SpriteCharacter* c = look(unit.look)) {
         Texture2D& mask = lookSilhouettes[unit.look];
@@ -76,9 +69,8 @@ UnitArt::Pictures UnitArt::pictures(const Unit& unit, SheetRow row, int frame, V
         return out;
     }
     const bool archer = unit.kind == UnitKind::Archer;
-    out.body = skeletons[archer][attacking]; out.mask = silhouettes[archer][attacking];
-    const float w = float(out.body.width);
-    out.source = {0, 0, facing < 0 ? w : -w, float(out.body.height)};
+    out.body = skeletons.frames[archer]; out.mask = skeletons.white[archer];
+    out.source = source;
     out.dest = {p.x - 32, p.y + BodyFeet - 48, 64, 64};
     return out;
 }
@@ -88,16 +80,15 @@ const SpriteCharacter* UnitArt::look(const std::string& id) {
     if (!found) { found.reset(new SpriteCharacter); found->load(id); }
     return found->texture.id ? found.get() : nullptr;       // Deleted character: normal picture
 }
-void UnitArt::drawNormal(UnitKind kind, Vector2 p, int facing, bool attacking, float walk, Color tint) const {
+void UnitArt::drawNormal(UnitKind kind, Vector2 p, int facing, Rectangle source, float walk, Color tint) const {
     if (kind == UnitKind::Npc) { drawDummy(p, facing, walk*12, false, ColorTint(tint, GetColor(0xffd27fff))); return; }
-    const Texture2D& picture = skeletons[kind == UnitKind::Archer][attacking];
-    const float side = 64, w = float(picture.width);
-    if (picture.id) DrawTexturePro(picture, {0, 0, facing < 0 ? w : -w, float(picture.height)}, {p.x - 32, p.y + BodyFeet - 48, side, side}, {0, 0}, 0, tint);
+    const Texture2D& picture = skeletons.frames[kind == UnitKind::Archer];
+    if (picture.id) DrawTexturePro(picture, source, {p.x - 32, p.y + BodyFeet - 48, 64, 64}, {0, 0}, 0, tint);
     else drawDummy(p, facing, walk*12, false, ColorTint(tint, PINK));
 }
 void UnitArt::drawIdle(const Unit& unit, Vector2 p, Color tint) {
     if (const SpriteCharacter* c = look(unit.look)) c->draw(RowIdle, 0, {p.x, p.y + BodyFeet}, unit.facing, tint);
-    else drawNormal(unit.kind, p, unit.facing, false, 0, tint);
+    else drawNormal(unit.kind, p, unit.facing, SkeletonArt::pose(unit.kind==UnitKind::Archer,unit.facing,0,0,-1,-1), 0, tint);
 }
 
 UnitWorld::UnitWorld(const Level& l, const TileSet& s, UnitArt& a) : level(l), set(s), art(a) { reset(); }
@@ -170,9 +161,15 @@ float UnitWorld::updateEnemy(Actor& a, size_t index, float dt, Vector2 player, b
         if (!clearPath(level, set, a.body.position, from)) from.x = a.body.position.x + 8*a.facing;     // Never inside a wall
         const float ax = player.x - from.x, ay = player.y - from.y, length = std::max(1.f, std::hypot(ax, ay));
         arrows.push_back({from, {ax/length*ArrowSpeed, ay/length*ArrowSpeed}, index, strength});
+        a.shotReleased = true;
         playSfx(Sfx::Arrow);
     } else if (!archer && std::abs(dx) > SwordStop) {
         a.moving = a.body.grounded && safeStep(level, set, a.body.position, a.facing);
+    } else if (archer && a.shotReleased && a.unit.look.empty() && a.cooldown > 0 && std::abs(dx) < SkeletonArt::RetreatRange) {
+        Vector2 behind = a.body.position;
+        behind.x -= a.facing*unitStat(a.unit, &Unit::speed)*dt;
+        a.moving = a.body.grounded && safeStep(level, set, behind, -a.facing);
+        if (!a.moving) a.speed = 0;
     } else if (a.cooldown <= 0 && !dodging) a.attackAge = 0;
     return 0;
 }
@@ -205,10 +202,14 @@ float UnitWorld::update(float dt, Vector2 player, bool playerAlive, bool dodging
         a.walk = a.moving ? a.walk + walkStep : 0;
         a.body.verticalSpeed += level.pull()*dt;
         if (a.body.grounded) a.ground = groundPhysics(level, set, a.body);
-        const float walk = a.moving && dt > 0 ? std::min(unitStat(a.unit, &Unit::speed)*a.ground.speed/100*(walkStep/dt), std::max(0.f, std::abs(dx) - SwordStop)/dt) : 0;
-        a.speed = approachSpeed(a.speed, a.facing*walk, a.ground.friction, dt);
+        const bool retreat = a.unit.kind == UnitKind::Archer;
+        const float room = retreat ? SkeletonArt::RetreatRange - std::abs(dx) : std::abs(dx) - SwordStop;
+        const float walk = a.moving && dt > 0 ? std::min(unitStat(a.unit, &Unit::speed)*a.ground.speed/100*(walkStep/dt), std::max(0.f,room)/dt) : 0;
+        a.speed = approachSpeed(a.speed, (retreat ? -1 : 1)*a.facing*walk, a.ground.friction, dt);
+        const float previousX = a.body.position.x;
         moveBody(level, set, a.body, (a.speed + a.push + (a.body.grounded ? a.ground.push : 0))*dt, a.body.verticalSpeed*dt, false);
         if (a.body.hitWall) a.speed = 0;
+        if(dt>0) a.stride = walk>0 && previousX!=a.body.position.x ? a.stride+std::abs(previousX-a.body.position.x) : 0;
         bounceBody(level, set, a.body);
         a.push *= std::exp(-KnockDrag*std::max(.1f, a.ground.friction/100)*dt);     // Slides further on ice
         a.spikes = std::max(0.f, a.spikes - dt);
@@ -354,11 +355,12 @@ std::vector<UnitWorld::Hit> UnitWorld::heroActed(const std::vector<Enemy>& befor
 void UnitWorld::drawActor(const Actor& a, const TimeStop* stop, Vector2 view) {
     const Vector2 p = a.body.position;
     const SpriteCharacter* look = art.look(a.unit.look);
-    const float gone = look && a.deadAge >= 0 ? look->length(RowDeath) : 0;     // The death animation plays first
+    const float gone = look ? look->length(RowDeath) : a.unit.kind==UnitKind::Npc ? 0 : SkeletonArt::DeathTime;
     if (a.deadAge >= gone + FadeTime) return;
     const float alpha = a.deadAge < gone ? 1 : 1 - (a.deadAge - gone)/FadeTime;
     SheetRow row = a.moving ? RowRun : RowIdle;
     int frame = 0;
+    const Rectangle source = SkeletonArt::pose(a.unit.kind==UnitKind::Archer,a.facing,a.idle,a.stride,a.attackAge,a.deadAge);
     const Color tint = Fade(a.hurtAge >= 0 && a.hurtAge < .12f ? Color{255, 130, 130, 255} : WHITE, alpha);
     if (look) {
         frame = look->loopFrame(row, a.moving ? a.walk : a.idle);
@@ -367,14 +369,14 @@ void UnitWorld::drawActor(const Actor& a, const TimeStop* stop, Vector2 view) {
             frame = look->onceFrame(row = RowAction, a.attackAge/(windupOf(a.unit) + Recover)*look->length(RowAction));
         else if (a.hurtAge >= 0) frame = look->onceFrame(row = RowHurt, a.hurtAge);
         look->draw(row, frame, {p.x, p.y + BodyFeet}, a.facing, tint);
-    } else art.drawNormal(a.unit.kind, p, a.facing, a.attackAge >= 0, a.walk, tint);
+    } else art.drawNormal(a.unit.kind, p, a.facing, source, a.walk, tint);
     if (a.deadAge < 0 && a.effect.draw) {       // Drawn for the height of the pier
         rlPushMatrix(); rlTranslatef(0, p.y - 242, 0);
         a.effect.draw(p.x, a.effect.remaining);
         rlPopMatrix();
     }
     if (a.deadAge < 0 && stop && stop->spirit && a.unit.kind != UnitKind::Npc) {    // Works on one screen
-        const UnitArt::Pictures pic = art.pictures(a.unit, row, frame, {p.x - view.x, p.y - view.y}, a.facing, a.attackAge >= 0);
+        const UnitArt::Pictures pic = art.pictures(a.unit, row, frame, {p.x - view.x, p.y - view.y}, a.facing, source);
         rlPushMatrix(); rlTranslatef(view.x, view.y, 0);
         stop->spirit(float(stop->remaining), pic.body, pic.mask, pic.source, pic.dest, a.stored, p.x - stop->casterX);
         rlPopMatrix();

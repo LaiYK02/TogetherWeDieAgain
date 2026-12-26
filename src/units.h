@@ -3,6 +3,7 @@
 #include "character.h"      // Enemy: how the coded heroes see the enemies
 #include "level.h"
 #include "sprite_character.h"
+#include "skeleton_art.h"
 #include <map>
 #include <memory>
 
@@ -10,8 +11,7 @@ extern const char* const unitNames[];       // By UnitKind, also the names in th
 
 // Pictures of all units. Shared by the editor and the play test.
 class UnitArt {
-    Texture2D skeletons[2][2]{};            // [archer][attacking]
-    Texture2D silhouettes[2][2]{};          // The same in white
+    SkeletonArt skeletons;
     std::map<std::string, std::unique_ptr<SpriteCharacter>> looks;
     std::map<std::string, Texture2D> lookSilhouettes;
 public:
@@ -21,11 +21,11 @@ public:
     UnitArt& operator=(const UnitArt&) = delete;
     void forgetLooks();                     // Reads the imported characters again when they are next needed
     const SpriteCharacter* look(const std::string& id);     // nullptr: use the normal picture
-    void drawNormal(UnitKind kind, Vector2 position, int facing, bool attacking, float walk, Color tint) const;
+    void drawNormal(UnitKind kind, Vector2 position, int facing, Rectangle source, float walk, Color tint) const;
     void drawIdle(const Unit& unit, Vector2 position, Color tint);
     // Picture and white silhouette of an enemy, for the time stop
     struct Pictures { Texture2D body, mask; Rectangle source, dest; };
-    Pictures pictures(const Unit& unit, SheetRow row, int frame, Vector2 position, int facing, bool attacking);
+    Pictures pictures(const Unit& unit, SheetRow row, int frame, Vector2 position, int facing, Rectangle source);
 };
 
 // A coded hero can block, return or dodge each attack by itself; without one update() adds up the damage
@@ -42,9 +42,10 @@ class UnitWorld {
         Body body;
         float hp = 0, cooldown = .5f, push = 0, speed = 0, spikes = 0, walk = 0, idle = 0;
         float attackAge = -1, hurtAge = -1, deadAge = -1;   // -1 = not happening
+        float stride = 0;
         TilePhysics ground;             // Of the tile stood on last: a jump keeps it, like the player
         int facing = 1, lastSwing = 0;
-        bool moving = false, talking = false;
+        bool moving = false, talking = false, shotReleased = false;
         EnemyEffect effect;             // Put on it by a hero: slowed or bound, with damage over time
         float forcedTime = 0;           // A skill moves it
         int stored = 0;                 // Damage taken while time stands still
