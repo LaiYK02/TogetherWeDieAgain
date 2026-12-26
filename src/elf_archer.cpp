@@ -20,6 +20,15 @@ constexpr float DashFrameTime = DashDuration/6;
 constexpr float TimeEpsilon = .00001f;
 constexpr float GuardRaise = .12f, GuardRelease = .11f, GuardHit = .38f;
 constexpr float GuardWalkStep = 6*SpriteScale; // Ground distance covered by one cell.
+// The planted boot moves roughly 32 source pixels back per run cell.
+constexpr float RunStep = 32*SpriteScale;
+constexpr Vector2 RunBelt[] = {
+    {124,133}, {122,128}, {121,138}, {121,136},
+    {122,133}, {121,128}, {121,138}, {121,135}
+};
+constexpr int RunShots[][FrameCount] = {
+    {0,1,2,3,4,6,7,7}, {0,2,3,1,5,6,4,7}
+};
 constexpr float HurtDuration = .22f; // Same clock as the shared stagger.
 constexpr float HurtCuts[] = {.02f, .05f, .08f, .12f, .15f, .18f, .20f};
 constexpr float DeathCuts[] = {.06f, .16f, .25f, .39f, .55f, .66f, .75f};
@@ -170,6 +179,26 @@ struct Arrow {
     Shot kind = Shot::Regular;
 };
 
+struct ArrowImpact {
+    Vector2 point;
+    bool ground;
+    float rotation = 0, age = 0;
+    float duration() const { return ground ? .32f : .26f; }
+};
+
+// The pier gives an exact intersection. Editor levels sample up to two pixels
+// inside a tile, which may also be a wall or ceiling. Aim the spray into air.
+ArrowImpact surfaceImpact(Vector2 from, Vector2 end) {
+    if (!terrain().solid(end)) return {end, true};
+    for (int i = 0; i < 8; ++i) {
+        const Vector2 mid{(from.x+end.x)/2, (from.y+end.y)/2};
+        if (terrain().solid(mid)) end = mid;
+        else from = mid;
+    }
+    if (!terrain().solid({end.x, from.y})) return {end, true, from.y <= end.y ? 0.f : 180.f};
+    return {end, true, from.x <= end.x ? -90.f : 90.f};
+}
+
 // Narrow the part of the arrow's swept segment that lies inside one axis of the hitbox.
 bool clipAxis(float start, float end, float low, float high, float& enter, float& exit) {
     const float delta = end - start;
@@ -184,17 +213,21 @@ class ElfArcher final : public Character {
     SpriteSheet idle{"idle.png"}, run{"run.png"}, jump{"jump.png"};
     SpriteSheet hurtPose{"hurt.png"}, deathPose{"death.png"};
     SpriteSheet first{"attack1.png"}, second{"attack2.png"};
+    SpriteSheet runLegs{"run_shot_legs.png"}, runBow{"run_shot_bow.png"};
+    SpriteSheet runBowUp{"run_shot_bow_up.png"}, runBowDown{"run_shot_bow_down.png"};
     SpriteSheet airRise{"air_attack_rise.png"}, airApex{"air_attack_apex.png"}, airFall{"air_attack_fall.png"};
     SpriteSheet dash{"dash.png"}, retreat{"skill_q_retreat.png"};
     SpriteSheet block{"block.png"}, blockWalk{"block_walk.png"}, blockHit{"block_hit.png"};
     SpriteSheet perfectBlock{"perfect_block.png"};
     SpriteSheet flight{"arrow_flight.png"}, windFlight{"arrow_flight_wind.png"};
+    SpriteSheet arrowHit{"arrow_hit.png"}, arrowGround{"arrow_ground.png"};
     SpriteSheet sky{"ultimate.png"}, skyArrow{"ultimate_arrow.png"};
     SpriteSheet aura{"ultimate_aura.png"}, bind{"ultimate_bind.png"};
     SpriteSheet stormCast{"skill_r.png"}, stormArrow{"skill_r_arrow.png"};
     SpriteSheet tornado{"skill_r_tornado.png", 2*FrameCount}; // 8 looping, then 8 bursting
     SpriteSheet rainCast{"skill_e.png"}, rainArrow{"skill_e_arrow.png"}, rainField{"skill_e_rain.png",16};
     std::vector<Arrow> arrows;
+    std::vector<ArrowImpact> impacts;
 
     float rainCastAge = -1;
     struct Rain {
@@ -226,7 +259,10 @@ class ElfArcher final : public Character {
     std::vector<WindTarget> boundEnemies;
 
     int stage = -1, attackFacing = 1, retreatFacing = 1;
-    int airReleaseFrame = -1;
+    int releaseFrame = -1;
+    float runDistance = 0, runX = 0;
+    int runDirection = 1;
+    bool haveRunX = false;
     float attackTime = 0, comboTime = 0;
     bool queued = false, running = false, airborne = false;
     float poseTime = 0, landTime = 0, deathAge = 0;
@@ -238,9 +274,42 @@ class ElfArcher final : public Character {
     float guardAge = 0, guardExit = 0, hitTime = 0, walkDistance = 0, lastX = 0;
     bool walkingGuard = false;
 
+    int stride() const { return int(runDistance/RunStep)%FrameCount; }
+
+    Vector2 beltOffset() const {
+        const Vector2 belt = RunBelt[stride()];
+        return {runDirection*(belt.x-128), belt.y-132};
+    }
+
+    void updateStride(const Player& p, float dt) {
+        // Track displacement after collision. Keep the same phase through both
+        // attacks, including hit stop and changes in attack or movement speed.
+        const int direction = int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
+        const float previous = haveRunX ? runX : p.position.x-direction*movementSettings().runSpeed*dt;
+        const float dx = p.position.x-terrain().previousX(previous);
+        runX = p.position.x;
+        haveRunX = true;
+        if (dt <= 0) return;
+        running = !airborne && !p.staggered() && !p.dodging() && !p.blocking
+            && retreatTime <= 0 && std::abs(dx) > TimeEpsilon;
+        if (!running) { runDistance = 0; return; }
+        runDirection = dx < 0 ? -1 : 1;
+        runDistance = std::fmod(runDistance+std::abs(dx), FrameCount*RunStep);
+    }
+
+    void drawRunShot(int frame, Rectangle body) const {
+        const int step = stride();
+        runLegs.draw(step, runDirection, body);
+        const Vector2 offset = beltOffset();
+        body.x += offset.x*SpriteScale;
+        body.y += offset.y*SpriteScale;
+        const SpriteSheet& bow = step%4 == 1 ? runBowUp : step%4 == 2 ? runBowDown : runBow;
+        bow.draw(RunShots[stage][frame], attackFacing, body);
+    }
+
     void beginAttack(int next, const Player& p, const std::vector<Enemy>& enemies) {
         stage = next;
-        airReleaseFrame = -1;
+        releaseFrame = -1;
         attackTime = comboTime = 0;
         attackFacing = p.facing;
         if (windLeft > 0) {
@@ -259,8 +328,13 @@ class ElfArcher final : public Character {
         const float speed = ArrowSpeed*(boosted ? WindSpeed : 1);
         const float angle = fromAir ? AirShotAngle*DEG2RAD : 0.f;
         const Vector2 velocity{facing*speed*std::cos(angle), speed*std::sin(angle)};
-        const Vector2 pixel = fromAir && release.airTip.x > 0
+        Vector2 pixel = fromAir && release.airTip.x > 0
             ? release.airTip : Vector2{release.tipColumn,release.tipRow};
+        if (running && !fromAir && kind == Shot::Regular && !wind) {
+            const Vector2 offset = beltOffset();
+            pixel = {178 + facing*offset.x, 101 + offset.y};
+            attackFacing = facing;
+        }
         const Vector2 tip{p.position.x + facing*(pixel.x - BodyFrame/2)*SpriteScale,
                           p.position.y + FootOffset + (pixel.y - FootRow)*SpriteScale};
         // Include the arrow's segment from the archer to the bow tip on its first frame.
@@ -272,6 +346,11 @@ class ElfArcher final : public Character {
     }
 
     void advanceArrows(std::vector<Enemy>& enemies, float dt) {
+        for (ArrowImpact& impact : impacts) impact.age += dt;
+        impacts.erase(std::remove_if(impacts.begin(), impacts.end(), [](const ArrowImpact& impact) {
+            return impact.age >= impact.duration();
+        }), impacts.end());
+
         for (Arrow& arrow : arrows) {
             if (arrow.target >= 0) {
                 if (arrow.target >= int(enemies.size()) || enemies[arrow.target].hp <= 0)
@@ -309,6 +388,16 @@ class ElfArcher final : public Character {
                     const size_t index = size_t(nearest-enemies.data());
                     vortex = {{nearest->x, terrain().enemyY(index)}, 0, arrow.wind, 1};
                     nearest->forcedMoveTime = std::max(nearest->forcedMoveTime, .06f);
+                }
+            }
+            // Use the first contact on the clipped sweep, even for a one-frame flight.
+            if (arrow.kind != Shot::Blade) {
+                const Vector2 start = arrow.sweepFrom;
+                if (nearest) {
+                    impacts.push_back({{start.x + (end.x-start.x)*firstHit,
+                                        start.y + (end.y-start.y)*firstHit}, false});
+                } else if (hitsGround) {
+                    impacts.push_back(surfaceImpact(start, end));
                 }
             }
             arrow.tip = arrow.sweepFrom = end;
@@ -764,7 +853,7 @@ public:
 
     void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
         deathAge = 0;
-        if (dt > 0) airReleaseFrame = -1;
+        if (dt > 0) releaseFrame = -1;
         const bool grounded = terrain().onGround(p);
         const float moveRate = actionRate(); // Used by shared movement just before update().
         if (!airborne && !grounded && moveRate > 1 && dt > 0) {
@@ -790,6 +879,8 @@ public:
             p.dashTime *= moveRate/actionRate();
         }
         if (casting || updateStorm(p, enemies, canAttack, dt) || updateRainCast(p, enemies, canAttack, dt)) {
+            runX = p.position.x;
+            runDistance = 0;
             if (dt > 0) advanceArrows(enemies, dt);
             return;
         }
@@ -804,6 +895,7 @@ public:
         }
         updateDash(p, actionDt);
         updateRetreat(p, enemies, canAttack, actionDt);
+        updateStride(p, dt);
         if (!canAttack) {
             stage = -1;
             comboTime = 0;
@@ -821,7 +913,7 @@ public:
                 if (previous < releaseTime && attackTime >= releaseTime) {
                     // F can advance more than one cell per step. Show the release
                     // on the shot's first draw, without delaying the next arrow.
-                    if (airborne) airReleaseFrame = release.frame;
+                    if (airborne || running) releaseFrame = release.frame;
                     releaseArrow(p, enemies, release, attack.damagePerArrow, attackFacing, airborne);
                 }
             }
@@ -836,14 +928,10 @@ public:
 
         if (stage >= 0 && retreatTime <= 0) retreatAge = -1;
         updateGuard(p, actionDt);
-        const bool moving = stage < 0 && grounded && !p.staggered()
-            && (IsKeyDown(KEY_A) != IsKeyDown(KEY_D));
-        if (moving || stage >= 0 || retreatAge >= 0 || guardAge > 0) dashRecovery = 0;
+        if (running || stage >= 0 || retreatAge >= 0 || guardAge > 0) dashRecovery = 0;
         const bool playingLanding = landTime > 0 && !p.dodging();
-        const float poseStep = moving && windLeft > 0 ? actionDt*WindRun : actionDt;
-        poseTime = moving == running && stage < 0 && grounded && !playingLanding && !p.staggered()
-            ? poseTime + poseStep : 0;
-        running = moving;
+        poseTime = !running && stage < 0 && grounded && !playingLanding && !p.staggered()
+            ? poseTime + actionDt : 0;
         if (dt > 0) advanceArrows(enemies, dt);
     }
 
@@ -856,12 +944,15 @@ public:
         stormAge = -1;
         vortex = {};
         arrows.clear();
+        impacts.clear();
         skyAge = -1;
         windLeft = 0;
         pulsesLeft = 0;
         boundEnemies.clear();
         stage = -1;
         running = false;
+        haveRunX = false;
+        runDistance = 0;
         airborne = false;
         poseTime = landTime = retreatTime = 0;
         retreatAge = dashAge = -1;
@@ -910,8 +1001,10 @@ public:
             if (airborne) {
                 const float speed = p.verticalSpeed/(MovementTimeScale*actionRate());
                 const SpriteSheet& sheet = speed < -80 ? airRise : speed < 100 ? airApex : airFall;
-                const int cell = airReleaseFrame >= 0 ? airReleaseFrame : frame;
+                const int cell = releaseFrame >= 0 ? releaseFrame : frame;
                 sheet.draw(AirPoses[stage][cell], attackFacing, body);
+            } else if (running) {
+                drawRunShot(releaseFrame >= 0 ? releaseFrame : frame, body);
             } else {
                 (stage == 0 ? first : second).draw(frame, attackFacing, body);
             }
@@ -921,9 +1014,10 @@ public:
             dash.draw(dashFrame, dashFacing, body);
         } else if (landTime > 0 && !p.dodging()) {
             jump.draw(landTime > LandTime/2 ? 6 : 7, p.facing, body);
+        } else if (running) {
+            run.draw(stride(), runDirection, body);
         } else {
-            const int frame = int(poseTime*(running ? 15 : 10))%FrameCount;
-            (running ? run : idle).draw(frame, p.facing, body);
+            idle.draw(int(poseTime*10)%FrameCount, p.facing, body);
         }
 
         drawVortex();
@@ -948,6 +1042,15 @@ public:
             const SpriteSheet& sprite = arrow.wind ? windFlight : flight;
             sprite.draw(int(arrow.age*24)%FrameCount, facing, {arrow.tip.x, arrow.tip.y, width, height},
                         {facing > 0 ? width : 0.f, height/2}, rotation);
+        }
+        for (const ArrowImpact& impact : impacts) {
+            const SpriteSheet& sprite = impact.ground ? arrowGround : arrowHit;
+            const int frame = std::min(FrameCount-1, int(impact.age*FrameCount/impact.duration()));
+            const float w = sprite.texture.width / FrameCount * SpriteScale;
+            const float h = sprite.texture.height * SpriteScale;
+            // Floor spray has eight pixels of transparent padding below the contact.
+            sprite.draw(frame, 1, {impact.point.x, impact.point.y, w, h},
+                        {w/2, impact.ground ? h-8*SpriteScale : h/2}, impact.rotation);
         }
     }
 };
