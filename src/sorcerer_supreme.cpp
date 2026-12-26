@@ -1,4 +1,5 @@
 #include "character.h"
+#include "audio.h"
 #include "terrain.h"
 #include <array>
 #include <cmath>
@@ -6,6 +7,14 @@
 #include <string>
 
 namespace {
+void spellSound(const char* name,float gain=.49f,float pitch=1.f) {
+    std::string path=std::string("sorcerer_supreme/sounds/")+name+".wav";
+    playHeroSfx(path.c_str(),gain,pitch);
+}
+void timeSound(int seconds) {
+    if(!seconds) spellSound("resume",.63f);
+    else spellSound("tick",.29f,seconds%2?1.15f:.92f);
+}
 constexpr float Scale = 0.375f, FootRow = 192, GroundOffset = 22;
 constexpr float DeckY = 264, WorldWidth = 640, SkullHeight = 32, SkullHalfWidth = 9;
 // DeckY and GroundY are the pier. Levels answer through terrain().
@@ -409,6 +418,8 @@ bool shieldContact(const Player& p, Vector2 from, Vector2 to, Vector2& contact) 
 }
 
 class SorcererSupreme final : public Character {
+    std::array<Image,SkillCount+1> icons{};
+    int bindingTicks=0;
     Sheet idle{"sorcerer_supreme_idle",16}, air{"sorcerer_supreme_air",8}, walk{"sorcerer_supreme_walking",12};
     // Ground and jump share casting poses. Q has its own crossed-leg sheets.
     Sheet first{"sorcerer_supreme_attack1",8,2}, second{"sorcerer_supreme_attack2",8,2}, third{"sorcerer_supreme_attack3",11,2};
@@ -460,6 +471,9 @@ class SorcererSupreme final : public Character {
     bool haveMotion = false;
 
     void setDefense(Defense state) {
+        if(state==Defense::Barrier) spellSound("shield",.34f);
+        if(state==Defense::Recover) spellSound("miss",.25f);
+        if(state==Defense::Return) spellSound("parry");
         if (state==Defense::Raising) raiseAge=0;
         if (state!=Defense::Idle) lowerRemaining=0;
         defense=state;
@@ -482,6 +496,7 @@ class SorcererSupreme final : public Character {
                 counter.target={attacker.x,terrain().enemyY(counter.source)+5};
                 if (defenseTime>=ReturnImpact) {
                     counter.hit=true;
+                    spellSound("reflect");
                     if (attacker.hp>0) damage(attacker,counter.damage);
                     burst(counter.target,-counter.facing,18,85);
                 }
@@ -575,6 +590,7 @@ class SorcererSupreme final : public Character {
         blink.entry=blink.start+blink.dir*inset;
         blink.exit=blink.end-blink.dir*inset;
         blink.time=0;
+        spellSound("portal");
     }
 
     void advanceBlink(Player& p,float dt) {
@@ -661,7 +677,8 @@ class SorcererSupreme final : public Character {
         float previous=eyeAge;
         eyeAge+=dt;
         if(previous<EyeOpen && eyeAge>=EyeOpen) {
-            p.timeStop={StopDuration,drawStoppedWorld,drawSpirit,p.position.x};
+            p.timeStop={StopDuration,drawStoppedWorld,drawSpirit,p.position.x,timeSound};
+            spellSound("stop",.62f);
             p.skills[Ultimate].start(EyeCooldown);
             for(size_t i=0;i<enemies.size();i++)
                 if(enemies[i].hp>0 && terrain().inView(i)) damage(enemies[i],EyeDamage);
@@ -729,7 +746,11 @@ class SorcererSupreme final : public Character {
                 if(!e.boss) e.windup=0;
                 applied=true;
             }
-            if(applied) p.skills[SkillR].start(BindCooldown);
+            if(applied) {
+                p.skills[SkillR].start(BindCooldown);
+                bindingTicks=BindTicks;
+                spellSound("bind");
+            }
         }
         if(bindAge>=BindCast) bindAge=-1;
     }
@@ -755,6 +776,7 @@ class SorcererSupreme final : public Character {
     }
 
     void releaseHeal(Player& p) {
+        spellSound("heal",.39f);
         p.skills[SkillE].start(HealCooldown);
         pulseAge=0;
         pulseCenter=p.position;
@@ -871,6 +893,8 @@ class SorcererSupreme final : public Character {
         }
     }
     void fire(const Player& p) {
+        if(stage==2) spellSound("beam");
+        else spellSound("bolt",.37f,stage==0?1.f:1.18f);
         released = true;
         Vector2 at = origin(p);
         burst(at,castDir,stage==2?18:8,stage==2?95.f:55.f);
@@ -940,6 +964,7 @@ class SorcererSupreme final : public Character {
         for (const FlightHit& h:flightHits) total+=h.damage;
         if (total<KnockDamage) return;
         flying=gliding=walking=false;
+        spellSound("land",.38f,.78f);
         flightHits.clear();
         fallAge=0;
         fallDuration=std::sqrt(2*std::max(0.f,standHeight(lastMotion.position)-lastMotion.position.y)/510.f);
@@ -1040,7 +1065,14 @@ class SorcererSupreme final : public Character {
     }
 
 public:
+    bool customCombatSounds() const override { return true; }
+    Image skillIcon(int slot) const override { return icons[slot+1]; }
     SorcererSupreme() {
+        const char* names[]={"portal","flight","heal","binding","eye"};
+        for(size_t i=0;i<icons.size();i++) {
+            auto path=std::string(GetApplicationDirectory())+"resources/sorcerer_supreme/icons/"+names[i]+".png";
+            icons[i]=LoadImage(path.c_str());
+        }
         Image poses=LoadImageFromTexture(hurtArt.texture);
         ashes[0]=ashMask(poses,false);
         ashes[1]=ashMask(poses,true);
@@ -1060,6 +1092,7 @@ public:
         UnloadImage(edges);
     }
     ~SorcererSupreme() override {
+        for(Image icon:icons) if(icon.data) UnloadImage(icon);
         UnloadTexture(flashMask);
         UnloadTexture(vignette);
     }
@@ -1086,6 +1119,7 @@ public:
         if (shield) {
             p.stamina-=10;
             ++p.blockedHits;
+            spellSound("block",.36f);
             burst(contact,p.facing,20,78);
         } else {
             setDefense(Defense::Return);
@@ -1128,6 +1162,17 @@ public:
     }
 
     void update(Player& p,std::vector<Enemy>& enemies,float dt) override {
+        // One discharge per pulse regardless of how many enemies are bound.
+        if(bindingTicks>0) {
+            int ticks=0;
+            for(const Enemy& e:enemies)
+                if(e.hp>0 && e.effect.draw==drawBinding) ticks=std::max(ticks,e.effect.ticksLeft);
+            if(ticks<bindingTicks) {
+                if(ticks) spellSound("shock",.19f,1.f+ticks*.035f);
+                else spellSound("break",.32f);
+                bindingTicks=ticks;
+            }
+        }
         // In a level, walls and conveyor belts also move the player between two updates.
         if (haveMotion) lastMotion.position={terrain().previousX(lastMotion.position.x),terrain().previousY(lastMotion.position.y)};
         impactAge+=dt;
@@ -1155,6 +1200,7 @@ public:
         updateDefense(p,enemies,dt);
         if (IsKeyPressed(KEY_Q) && !p.staggered() && p.skills[SkillQ].ready()) {
             flying=!flying;
+            spellSound(flying?"lift":"land",.4f);
             flightHits.clear();
             gliding=false;
             p.skills[SkillQ].readyAge=0; // Flash the slot on each toggle, without a cooldown.
@@ -1162,7 +1208,10 @@ public:
         const bool guarding=defense!=Defense::Idle;
         if (guarding || blink.active() || p.dodging() || p.staggered()) eyeAge=bindAge=healCast=-1;
         else if (stage<0 && healCast<0 && bindAge<0 && eyeAge<0) {
-            if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && p.timeStop.remaining<=0) eyeAge=0;
+            if (IsKeyPressed(KEY_F) && p.skills[Ultimate].ready() && p.timeStop.remaining<=0) {
+                eyeAge=0;
+                spellSound("charge",.41f);
+            }
             else if (IsKeyPressed(KEY_E) && p.skills[SkillE].ready()) healCast=0;
             else if (IsKeyPressed(KEY_R) && p.skills[SkillR].ready()) beginBinding(p,enemies);
         }

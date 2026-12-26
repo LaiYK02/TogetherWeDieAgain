@@ -8,6 +8,7 @@ enum class Sfx { Jump, Dash, Attack, Skill, Hit, Hurt, Death, Arrow, Bounce, Cle
 constexpr int SfxCount = 10;
 extern const char* const sfxNames[SfxCount];
 void playSfx(Sfx sound);
+void playHeroSfx(const char* relativePath, float volume, float pitch=1.f);
 
 // resources/music/<id>.ogg, .mp3 or .wav, repeated until stopMusic() of the same owner
 void startMusic(const void* owner, const std::string& id, int volume);     // volume in percent

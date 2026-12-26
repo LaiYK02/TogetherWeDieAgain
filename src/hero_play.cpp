@@ -118,8 +118,10 @@ void HeroPlay::move(float dt) {
     const bool wasDashing = player.dashTime > 0;
     heroMove(player, dt, hero->movementSettings());
     if (standing && player.verticalSpeed < 0) playSfx(Sfx::Jump);
-    if (!wasDashing && player.dashTime > 0) playSfx(Sfx::Dash);
-    if (player.attackPressed) playSfx(Sfx::Attack);
+    if (!hero->customCombatSounds()) {
+        if (!wasDashing && player.dashTime > 0) playSfx(Sfx::Dash);
+        if (player.attackPressed) playSfx(Sfx::Attack);
+    }
     float dx = player.position.x - pier.x, dy = player.position.y - pier.y;
     if (dt > 0) {
         if (standing && player.verticalSpeed == 0) {        // Nothing holds it up when the tile ends
@@ -184,7 +186,7 @@ void HeroPlay::step(float dt, float realTime) {
         Cooldown skillsBefore[SkillCount];
         std::copy(player.skills, player.skills + SkillCount, skillsBefore);
         hero->update(player, now, own);
-        for (int i = 0; i < SkillCount; i++)     // Used: it cools down now, or its slot flashes without a cooldown
+        if (!hero->customCombatSounds()) for (int i = 0; i < SkillCount; i++)
             if (skillsBefore[i].ready() && (!player.skills[i].ready() || (player.skills[i].readyAge == 0 && skillsBefore[i].readyAge != 0))) playSfx(Sfx::Skill);
         settle();
         heroSkills(player, own, realTime);
@@ -207,9 +209,8 @@ void HeroPlay::step(float dt, float realTime) {
     if (worldStep > 0) {
         TimeStop& stop = player.timeStop;
         if (stop.remaining > 0) {
-            stop.remaining -= worldStep;
             units.updateStopped(worldStep);
-            if (stop.remaining <= .000001) {
+            if (stop.advance(worldStep)) {
                 stop = {};
                 for (const UnitWorld::Hit& hit : units.releaseStored()) effects.add(player, hit.position, hit.damage);
             }

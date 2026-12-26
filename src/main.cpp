@@ -68,6 +68,7 @@
 ********************************************************************************************/
 
 #include "character.h"
+#include "audio.h"
 #include "hero_rules.h"
 #include "hero_select.h"
 #include "level_editor.h"
@@ -385,8 +386,7 @@ void updateEnemies(Arena& a,float dt,Character& hero) {
         } else if(e.cooldown<=0 && !p.dodging()) e.windup=e.archer?0.55f:0.34f;
     }
     if(frozen) {
-        p.timeStop.remaining-=dt;
-        if(p.timeStop.remaining<=.000001) {
+        if(p.timeStop.advance(dt)) {
             p.timeStop={};
             for(size_t i=0;i<a.enemies.size();i++) {
                 Enemy& e=a.enemies[i];
@@ -595,7 +595,7 @@ void pixelText(const char* s,int cx,int y,int size,Color c) {   // Centred, with
     }
 }
 // remain: part of the cooldown still to go (0..1); left: seconds; ready: time since it came off cooldown
-void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float ready) {
+void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float ready,Image icon) {
     const Color edge=ink(0x1b2533), fill=ink(0x243444), top=ink(0x2e4256), rim=ink(0xffdb9f), rim2=ink(0xb98a52);
     const Color shade=ink(0x0e141c), glow=ink(0xfff3c4), gold=ink(0xffc23a);
     bool fresh=ready>=0 && ready<SkillGlowTime;
@@ -613,7 +613,13 @@ void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float
         if(d>R-1.5f) { dot(cx+x,cy+y,fresh?gold:rim2); continue; }
         if(d>R-2.5f) { dot(cx+x,cy+y,edge); continue; }
         dot(cx+x,cy+y,y<-R*0.3f?top:fill);
-        if(std::abs(std::abs(x)+std::abs(y)-std::round(R*0.45f))<0.5f) dot(cx+x,cy+y,rim2,0.6f);  // Empty icon for now
+        if(icon.data) {
+            int u=int(std::round(x*r/R))+icon.width/2, v=int(std::round(y*r/R))+icon.height/2;
+            if(u>=0 && u<icon.width && v>=0 && v<icon.height) {
+                Color pixel=GetImageColor(icon,u,v);
+                if(pixel.a) dot(cx+x,cy+y,pixel,pixel.a/255.f);
+            }
+        } else if(std::abs(std::abs(x)+std::abs(y)-std::round(R*0.45f))<0.5f) dot(cx+x,cy+y,rim2,0.6f);
         float angle=std::atan2(float(x),float(-y));        // Clockwise from 12 o'clock
         if(angle<0) angle+=2*PI;
         if(remain>0 && angle>=sweep) dot(cx+x,cy+y,shade,0.72f);
@@ -625,20 +631,23 @@ void skillSlot(int cx,int cy,int r,const char* key,float remain,float left,float
     if(remain>0 && remain<1) for(float d=0;d<R-2.5f;d+=0.5f) dot(cx+std::sin(sweep)*d,cy-std::cos(sweep)*d,rim,0.85f);
     if(remain>0 && left<=SkillCountdown) {
         int big=r>12?2:1;
+        if(icon.data) DrawRectangle(cx-6*big,cy-2*big-1,12*big+1,5*big+2,Fade(shade,.78f));
         pixelText(TextFormat("%.1f",std::ceil(left*10)/10),cx,cy-2*big,big,WHITE);
     }
     int width=int(std::strlen(key))*4+3, ky=cy+r+4;
     DrawRectangle(cx-width/2,ky,width,9,edge); DrawRectangle(cx-width/2+1,ky+1,width-2,7,fill);
     pixelText(key,cx,ky+2,1,rim);
 }
-void skillBar(const Player& p,float dashCost) {
+void skillBar(const Player& p,const Character& hero) {
+    const float dashCost=hero.movementSettings().dashCost;
     struct Slot { const char* key; int x, r; int skill; };     // skill -1 = the shared dash
     const Slot slots[]={{"SHIFT",-62,11,-1},{"Q",-34,11,SkillQ},{"F",0,16,Ultimate},{"E",34,11,SkillE},{"R",62,11,SkillR}};
     for(const Slot& s:slots) {
         int cy=322-(s.r-11);
         const Cooldown& c=s.skill<0?p.dash:p.skills[s.skill];
-        if(s.skill<0 && c.ready() && p.stamina<dashCost) skillSlot(W/2+s.x,cy,s.r,s.key,1,99,-1);  // Dark until there is stamina to dash
-        else skillSlot(W/2+s.x,cy,s.r,s.key,c.total>0?c.left/c.total:0,c.left,c.readyAge);
+        const Image icon=hero.skillIcon(s.skill);
+        if(s.skill<0 && c.ready() && p.stamina<dashCost) skillSlot(W/2+s.x,cy,s.r,s.key,1,99,-1,icon);
+        else skillSlot(W/2+s.x,cy,s.r,s.key,c.total>0?c.left/c.total:0,c.left,c.readyAge,icon);
     }
 }
 void tickSkills(Player& p,float step,float dt) {
@@ -710,7 +719,7 @@ void render(const Arena& a,const Character& hero,const SkeletonArt& art,float ti
 void overlay(const Arena& a,const Character& hero) {
     const Player& p=a.player;
     hud(p,hero.showControlHints());
-    skillBar(p,hero.movementSettings().dashCost);
+    skillBar(p,hero);
     if(!p.hp){
         const char* message="You fell";
         box(225,50,190,45,0x243444);    // High enough not to cover the death close-up
@@ -730,7 +739,7 @@ float heroStep(Player& p,float dt) {
 void heroMove(Player& p,float dt,const MovementSettings& movement) { movePlayer(p,dt,movement); }
 void heroHurt(Player& p,int damage,bool canGuard) { hurt(p,damage,canGuard); }
 void heroSkills(Player& p,float step,float dt) { tickSkills(p,step,dt); }
-void heroHud(const Player& p,const Character& hero) { hud(p,false); skillBar(p,hero.movementSettings().dashCost); }
+void heroHud(const Player& p,const Character& hero) { hud(p,false); skillBar(p,hero); }
 // Every hit is a small pier of its own, drawn at the height of the enemy
 struct HitEffects::Data {
     struct Hit { Arena arena; float down, age; };
@@ -804,6 +813,7 @@ int main(int argc,char** argv) {
     float time=0;
     while(!WindowShouldClose()){
         float dt=std::min(GetFrameTime(),1.f/30);
+        if(IsKeyPressed(KEY_M)) toggleMute();
         if(IsKeyPressed(KEY_T)){
             bool wasDead=arena.player.hp<=0;
             arena=Arena{};

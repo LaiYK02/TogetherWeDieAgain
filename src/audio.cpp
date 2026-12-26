@@ -3,6 +3,7 @@
 #include "level.h"
 #include "raylib.h"
 #include <algorithm>
+#include <map>
 
 const char* const sfxNames[SfxCount] = {"jump", "dash", "attack", "skill", "hit", "hurt", "death", "arrow", "bounce", "clear"};
 
@@ -19,8 +20,10 @@ std::string musicPath(const std::string& id) {
     return "";
 }
 
-// Opened when the first level is played, so the editor and the pier do not need it
+// Open lazily on the first level or hero sound, including practice.
 struct Audio {
+    struct Clip { Sound sound{}; double last=-1; };
+    std::map<std::string,Clip> clips;
     Sound sounds[SfxCount]{};
     double played[SfxCount]{};
     Music music{};
@@ -45,6 +48,7 @@ struct Audio {
     ~Audio() {
         if (!ready) return;
         endMusic();
+        for(auto& pair : clips) if(IsSoundValid(pair.second.sound)) UnloadSound(pair.second.sound);
         for (Sound& sound : sounds) if (IsSoundValid(sound)) UnloadSound(sound);
         CloseAudioDevice();
     }
@@ -52,6 +56,23 @@ struct Audio {
 Audio& audio() { static Audio one; return one; }
 }
 
+void playHeroSfx(const char* relativePath,float volume,float pitch) {
+    Audio& a=audio();
+    if(a.quiet) return;
+    a.open();
+    if(!a.ready) return;
+    auto found=a.clips.emplace(relativePath,Audio::Clip{});
+    auto& clip=found.first->second;
+    if(found.second) {
+        std::string path=std::string(GetApplicationDirectory())+"resources/"+relativePath;
+        if(FileExists(path.c_str())) clip.sound=LoadSound(path.c_str());
+    }
+    if(!IsSoundValid(clip.sound) || GetTime()-clip.last<SameSoundPause) return;
+    clip.last=GetTime();
+    SetSoundPitch(clip.sound,pitch);
+    SetSoundVolume(clip.sound,volume);
+    PlaySound(clip.sound);
+}
 void playSfx(Sfx sound) {
     Audio& a = audio();
     a.open();

@@ -1,6 +1,7 @@
 #pragma once
 #include "raylib.h"
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 // Skill bar slots, drawn by main.cpp at the bottom of the screen. Shift (dash) has its own slot.
@@ -30,6 +31,14 @@ struct TimeStop {
     void (*background)(float)=nullptr;
     void (*spirit)(float,Texture2D,Texture2D,Rectangle,Rectangle,int,float)=nullptr;
     float casterX=0; // Fixed at release, even if the player crosses a frozen enemy.
+    void (*onSecond)(int)=nullptr;
+    bool advance(double dt) {
+        int prior=int(std::ceil(remaining-.000001));
+        remaining-=dt;
+        int now=int(std::ceil(remaining-.000001));
+        if(onSecond && now<prior) onSecond(std::max(0,now));
+        return remaining<=.000001;
+    }
 };
 
 // Logical pixels on the single training platform. The position is the orb centre.
@@ -98,6 +107,8 @@ struct Character {
 
     virtual void update(Player&, std::vector<Enemy>&, float dt) = 0;
     virtual MovementSettings movementSettings() const { return {}; }
+    virtual Image skillIcon(int /* -1 for dash, otherwise SkillSlot */) const { return {}; }
+    virtual bool customCombatSounds() const { return false; }
     virtual GuardResult intercept(Player&, const IncomingAttack&, const Enemy&) { return GuardResult::Standard; }
     virtual int incomingDamage(int amount) const { return amount; }
     virtual bool useParryCamera() const { return true; }
