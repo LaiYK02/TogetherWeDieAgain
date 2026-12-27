@@ -14,7 +14,9 @@ constexpr float ComboWindow = 0.4f, LandTime = 0.10f;
 constexpr float ArrowSpeed = 360, ArrowRadius = 2, AirShotAngle = 15, GroundShotGravity = 18;
 constexpr float RetreatDuration = 0.20f/MovementTimeScale, RetreatSpeed = 60/RetreatDuration;
 constexpr float RetreatLift = 96*MovementTimeScale, RetreatCooldown = 6;
-constexpr int RetreatDamage = 24;
+constexpr int RetreatDamage = 48;
+constexpr float RetreatArrowSpeed = 480, RetreatRange = 640, RetreatArrowRadius = 5;
+constexpr float RetreatBurstTime = .30f, RetreatTrailTime = .22f;
 constexpr float DashDuration = .12f/MovementTimeScale, HeldDashDuration = .24f/MovementTimeScale;
 constexpr float DashFrameTime = DashDuration/6;
 constexpr float TimeEpsilon = .00001f;
@@ -46,6 +48,8 @@ int reactionFrame(float age, const float (&cuts)[FrameCount-1]) {
 // the game clock. The same rate applies to the cast before the buff starts.
 constexpr float WindTempo = 2.f;
 constexpr float SkyRelease = .72f, SkyRecovery = 1.04f;
+constexpr float WindEndDuration = .36f;
+constexpr float WindGlideSpeed = 65.f;
 constexpr float WindDuration = 30, WindRun = 1.4f, WindAttack = 1.5f;
 constexpr float WindDamage = 1.5f, WindSpeed = 1.6f*WindTempo;
 constexpr int WindHeal = 3, WindTickDamage = 6; // Once per second
@@ -173,7 +177,7 @@ constexpr int AirPoses[][FrameCount] = {
     {0, 2, 3, 1, 5, 6, 4, 7},
 };
 
-enum class Shot { Regular, Storm, Blade };
+enum class Shot { Regular, Storm, Blade, Retreat };
 
 struct Arrow {
     Vector2 tip, velocity, sweepFrom;
@@ -182,7 +186,9 @@ struct Arrow {
     bool wind, spent = false;
     int target = -1;
     Shot kind = Shot::Regular;
-    float carrySpeed = 0;
+    Vector2 carry{};
+    float distanceLeft = RetreatRange;
+    std::vector<size_t> pierced{};
 };
 
 struct ArrowImpact {
@@ -224,7 +230,9 @@ class ElfArcher final : public Character {
     SpriteSheet runBowUp{"run_shot_bow_up.png"}, runBowDown{"run_shot_bow_down.png"};
     SpriteSheet airRise{"air_attack_rise.png"}, airApex{"air_attack_apex.png"}, airFall{"air_attack_fall.png"};
     SpriteSheet dash{"dash.png"}, retreat{"skill_q_retreat.png"};
+    SpriteSheet retreatArrow{"skill_q_arrow.png"}, retreatBurst{"skill_q_burst.png"}, retreatTrail{"skill_q_trail.png"};
     SpriteSheet dashShot{"dash_shot.png"}, dashTrail{"dash_trail.png"};
+    SpriteSheet airDash{"air_dash.png"}, airDashShot{"air_dash_shot.png"}, airTrail{"air_dash_wind.png"};
     SpriteSheet block{"block.png"}, blockWalk{"block_walk.png"}, blockHit{"block_hit.png"};
     SpriteSheet perfectBlock{"perfect_block.png"};
     SpriteSheet flight{"arrow_flight.png"}, windFlight{"arrow_flight_wind.png"};
@@ -262,6 +270,8 @@ class ElfArcher final : public Character {
     int skyFacing = 1;
     Vector2 skyOrigin{};
     float windLeft = 0;
+    float windEndAge = WindEndDuration;
+    bool windEndPose = false;
     float actionRate() const { return windLeft > 0 ? WindTempo : 1.f; }
     int pulsesLeft = 0;
     struct WindTarget { float x = 0, feet = 0; bool alive = false; };
@@ -290,7 +300,11 @@ class ElfArcher final : public Character {
     float poseTime = 0, landTime = 0, deathAge = 0;
     float retreatAge = -1, retreatTime = 0; // Pose continues after the horizontal move.
     bool retreatFromAir = false;
+    Vector2 kickPoint{};
+    float kickAge = RetreatBurstTime;
     int dashFrame = -1, dashFacing = 1;
+    Vector2 dashAxis{};
+    bool aerialDash() const { return dashAxis.x != 0 || dashAxis.y != 0; }
     bool dashOpener = false;
     float dashAge = -1, dashRecovery = 0;
     int seenBlocks = -1;
@@ -374,11 +388,22 @@ class ElfArcher final : public Character {
                       const Release& release, int damage, int facing,
                       bool fromAir, bool wind = false, Shot kind = Shot::Regular) {
         const bool boosted = windLeft > 0;
-        const int target = boosted ? closestEnemy(enemies, p.position) : -1;
+        const bool piercing = kind == Shot::Retreat;
+        const int target = boosted && !piercing ? closestEnemy(enemies, p.position) : -1;
         const bool fromDash = kind == Shot::Regular && !wind && dashShooting();
         if (fromDash) facing = attackFacing = dashFacing;
         else if (target >= 0) facing = enemies[target].x < p.position.x ? -1 : 1;
-        const float speed = ArrowSpeed*(boosted ? WindSpeed : 1);
+        const float speed = piercing ? RetreatArrowSpeed : ArrowSpeed*(boosted ? WindSpeed : 1);
+        if (fromDash && aerialDash()) {
+            // Project along the bow axis, including strictly vertical shots.
+            const Vector2 tip{p.position.x+dashAxis.x*62*SpriteScale,
+                              p.position.y+dashAxis.y*62*SpriteScale};
+            const float carry = p.dodging() && !boosted ? movementSettings().dashSpeed : 0.f;
+            arrows.push_back({tip, {dashAxis.x*speed,dashAxis.y*speed}, p.position,
+                              boosted ? int(std::round(damage*WindDamage)) : damage,
+                              0, 0, boosted, false, target, kind, {dashAxis.x*carry,dashAxis.y*carry}});
+            return;
+        }
         const float angle = fromAir ? AirShotAngle*DEG2RAD : 0.f;
         const Vector2 velocity{facing*speed*std::cos(angle), speed*std::sin(angle)};
         Vector2 pixel = fromAir && release.airTip.x > 0
@@ -397,9 +422,9 @@ class ElfArcher final : public Character {
         const float timeToTip = (tip.x - p.position.x)/velocity.x;
         const Vector2 sweepFrom{p.position.x, tip.y - velocity.y*timeToTip};
         if (boosted) damage = int(std::round(damage*WindDamage));
-        const float gravity = fromAir || boosted || kind == Shot::Storm ? 0.f : GroundShotGravity;
+        const float gravity = fromAir || boosted || piercing || kind == Shot::Storm ? 0.f : GroundShotGravity;
         const float carry = fromDash && p.dodging() && !boosted ? facing*movementSettings().dashSpeed : 0.f;
-        arrows.push_back({tip, velocity, sweepFrom, damage, gravity, 0, wind || boosted, false, target, kind, carry});
+        arrows.push_back({tip, velocity, sweepFrom, damage, gravity, 0, wind || boosted, false, target, kind, {carry,0}});
     }
 
     void advanceArrows(std::vector<Enemy>& enemies, float dt) {
@@ -422,13 +447,24 @@ class ElfArcher final : public Character {
                     }
                 }
             }
-            Vector2 end{arrow.tip.x + arrow.velocity.x*dt,
-                        arrow.tip.y + (arrow.velocity.y + arrow.gravity*dt/2)*dt};
+            const bool piercing = arrow.kind == Shot::Retreat;
+            float flightDt = dt;
+            if (piercing) {
+                // Clip the sweep before testing terrain and enemies, including on a long frame.
+                const float travel = std::min(arrow.distanceLeft, RetreatArrowSpeed*dt);
+                arrow.distanceLeft -= travel;
+                flightDt = travel/RetreatArrowSpeed;
+            }
+            Vector2 end{arrow.tip.x + arrow.velocity.x*flightDt,
+                        arrow.tip.y + (arrow.velocity.y + arrow.gravity*flightDt/2)*flightDt};
             // Carry both arrows only for the remainder of the same dash.
             // Otherwise the faster archer can catch the first arrow during a redraw.
-            if (dashAge < 0 || (dashAge == 0 && arrow.age > 0)) arrow.carrySpeed = 0;
-            end.x += arrow.carrySpeed*dt;
+            if (dashAge < 0 || (dashAge == 0 && arrow.age > 0)) arrow.carry = {};
+            end.x += arrow.carry.x*dt;
+            end.y += arrow.carry.y*dt;
             const bool hitsGround = terrain().hitsGround(arrow.sweepFrom, end);
+            // The wider wind arrow still clips a standing target at the top of the Q hop.
+            const float radius = piercing ? RetreatArrowRadius : ArrowRadius;
             Enemy* nearest = nullptr;
             float firstHit = 1;
             for (size_t i = 0; i < enemies.size(); ++i) {
@@ -437,8 +473,13 @@ class ElfArcher final : public Character {
                 const float feet = terrain().enemyY(i) + FootOffset;
                 float enter = 0, exit = firstHit;
                 if (!clipAxis(arrow.sweepFrom.x, end.x, e.x - EnemyHalfWidth, e.x + EnemyHalfWidth, enter, exit)
-                    || !clipAxis(arrow.sweepFrom.y, end.y, feet - EnemyHeight - ArrowRadius, feet + ArrowRadius, enter, exit)) continue;
-                if (!nearest || enter < firstHit) {
+                    || !clipAxis(arrow.sweepFrom.y, end.y, feet - EnemyHeight - radius, feet + radius, enter, exit)) continue;
+                if (piercing) {
+                    if (std::find(arrow.pierced.begin(), arrow.pierced.end(), i) != arrow.pierced.end()) continue;
+                    arrow.pierced.push_back(i);
+                    e.hp = std::max(0, e.hp-arrow.damage);
+                    impacts.push_back({{}, int(i)});
+                } else if (!nearest || enter < firstHit) {
                     firstHit = enter;
                     nearest = &e;
                 }
@@ -457,6 +498,10 @@ class ElfArcher final : public Character {
             arrow.tip = arrow.sweepFrom = end;
             arrow.velocity.y += arrow.gravity*dt;
             arrow.age += dt*actionRate(); // Visual phase only; velocity already includes WindSpeed.
+            if (piercing) {
+                arrow.spent = hitsGround || arrow.distanceLeft <= 0;
+                continue;
+            }
             const Rectangle view = terrain().view();
             arrow.spent = nearest || hitsGround || end.x < view.x-32 || end.x > view.x+view.width+32
                 || end.y < view.y-32 || end.y > view.y+view.height+32;
@@ -742,7 +787,8 @@ class ElfArcher final : public Character {
                 // Both controllers zero speed on contact. Extrapolate through
                 // the remaining distance, not a full frame past the platform.
                 const float drop = std::max(0.f, p.position.y-lastAirY);
-                const float speed = std::sqrt(fallSpeed*fallSpeed + 2*fallAcceleration*drop);
+                const float speed = p.airDashing() ? p.airDashDir.y*movementSettings().dashSpeed
+                    : std::sqrt(fallSpeed*fallSpeed + 2*fallAcceleration*drop);
                 const float strength = std::max(0.f, std::min(1.f, (speed-80)/320));
                 groundGusts.push_back({lastGround, true, strength});
             }
@@ -785,7 +831,15 @@ class ElfArcher final : public Character {
         windJumpAge = airborne ? std::min(WindJumpTime, windJumpAge+dt) : WindJumpTime;
 
         // The shared cooldown counts world seconds, even during a perfect parry.
+        const bool wasActive = windLeft > 0;
         windLeft = p.skills[Ultimate].left;
+        if (wasActive && windLeft <= 0) {
+            windEndAge = 0;
+            windEndPose = true;
+        } else {
+            windEndAge = windLeft > 0 ? WindEndDuration : std::min(WindEndDuration, windEndAge+dt);
+            if (windEndAge >= WindEndDuration) windEndPose = false;
+        }
         while (pulsesLeft > 0 && windLeft <= pulsesLeft-1+TimeEpsilon) {
             p.hp = std::min(100, p.hp+WindHeal);
             for (size_t i = 0; i < std::min(boundEnemies.size(), enemies.size()); ++i) {
@@ -821,7 +875,16 @@ class ElfArcher final : public Character {
     }
 
     void drawWind(const Player& p, Rectangle body) const {
-        if (windLeft <= 0 || p.hp <= 0) return;
+        if (p.hp <= 0) return;
+        if (windLeft <= 0) {
+            // Let the last gust dissipate without extending the buff or enemy binds.
+            if (windEndAge < WindEndDuration) {
+                const float t = windEndAge/WindEndDuration;
+                body.y -= 10*t;
+                aura.draw(int(windEndAge*14)%FrameCount, 1, body, {0,0}, 0, Fade(WHITE, 1-t));
+            }
+            return;
+        }
         const float age = (WindDuration-windLeft)*WindTempo;
         const int frame = int(age*14)%FrameCount;
         for (const WindTarget& target : boundEnemies)
@@ -838,6 +901,7 @@ class ElfArcher final : public Character {
     }
 
     void updateRetreat(Player& p, const std::vector<Enemy>& enemies, bool canAttack, float dt) {
+        bool fire = false;
         if (!canAttack || p.dodging()) {
             retreatTime = 0;
             retreatAge = -1;
@@ -854,10 +918,7 @@ class ElfArcher final : public Character {
             const float releaseTime = RetreatRelease.frame*RetreatFrameTime;
             const float previous = retreatAge;
             retreatAge += dt;
-            if (previous < releaseTime && retreatAge >= releaseTime) {
-                // A ground Q lifts the player before the release, but still fires horizontally.
-                releaseArrow(p, enemies, RetreatRelease, RetreatDamage, retreatFacing, retreatFromAir, true);
-            }
+            fire = previous < releaseTime && retreatAge >= releaseTime;
             if (retreatTime <= 0 && !airborne && landTime <= 0) retreatAge = -1;
         }
         if (retreatTime > 0) {
@@ -866,9 +927,17 @@ class ElfArcher final : public Character {
             p.position.x = terrain().reach(p.position, retreatX);
             retreatTime -= step;
         }
+        if (fire) {
+            // Frame 3: anchor the pressure wave at the extended boot after moving.
+            kickPoint = {p.position.x + retreatFacing*(187-BodyFrame/2)*SpriteScale,
+                         p.position.y + FootOffset + (128-FootRow)*SpriteScale};
+            kickAge = 0;
+            releaseArrow(p, enemies, RetreatRelease, RetreatDamage, retreatFacing, retreatFromAir, true, Shot::Retreat);
+        }
     }
 
     int retreatFrame() const {
+        if (kickAge == 0) return RetreatRelease.frame; // A long frame can cross two animation cells.
         if (retreatAge < 3*RetreatFrameTime) return int(retreatAge/RetreatFrameTime);
         if (retreatTime > 0) return 3;
         if (airborne) return retreatAge < .24f ? 4 : 5;
@@ -876,13 +945,24 @@ class ElfArcher final : public Character {
     }
 
     void updateDash(const Player& p, float dt) {
+        // A dive can touch down before the dodge timer expires. Let the
+        // landing pose take over without shortening the protection window.
+        if (p.airDashing() && !airborne) {
+            dashAge = -1;
+            dashFrame = -1;
+            dashRecovery = 0;
+            dashAxis = {};
+            return;
+        }
         // movePlayer has already subtracted this step, including any hold extension.
-        const bool start = p.dodging() && (dashAge < 0 || (p.dashCanExtend && IsKeyPressed(KEY_LEFT_SHIFT)));
+        const bool start = p.dodging() && (dashAge < 0 || p.airDashStarted ||
+            (!p.airDashing() && p.dashCanExtend && IsKeyPressed(KEY_LEFT_SHIFT)));
         if (dt <= 0 && !start) return;
         if (p.dodging()) {
             if (start) {
                 dashAge = 0;
                 dashFacing = p.facing;
+                dashAxis = p.airDashDir;
             } else dashAge += dt;
             const int tick = int((dashAge+TimeEpsilon)/DashFrameTime);
             // At high refresh rates the last cell spans several updates. Stay low
@@ -896,13 +976,25 @@ class ElfArcher final : public Character {
             dashAge = -1;
             dashFrame = 5;
             dashRecovery = LandTime;
-        } else if (dashRecovery > TimeEpsilon && !airborne && !p.staggered()) {
+        } else if (dashRecovery > TimeEpsilon && (aerialDash() || !airborne) && !p.staggered()) {
             dashFrame = dashRecovery > LandTime/2 + TimeEpsilon ? 6 : 7;
             dashRecovery = std::max(0.f, dashRecovery-dt);
         } else {
             dashFrame = -1;
             dashRecovery = 0;
         }
+    }
+
+    void drawAirDash(const Player& p) const {
+        const bool shooting = dashShooting();
+        const float size = BodyFrame*SpriteScale;
+        const Rectangle dest{p.position.x,p.position.y,size,size};
+        const Vector2 pivot{size/2,size/2};
+        const float angle = std::atan2(dashAxis.y*dashFacing, std::abs(dashAxis.x))*RAD2DEG;
+        if (dashFrame >= 0) airTrail.draw(dashFrame,dashFacing,dest,pivot,angle);
+        const int frame = shooting ? DashShots[stage][attackCell()] : dashFrame;
+        const float blend = shooting || frame < 6 ? 1.f : frame == 6 ? .5f : 0.f;
+        (shooting ? airDashShot : airDash).draw(frame,dashFacing,dest,pivot,angle*blend);
     }
 
     void updateGuard(const Player& p, float dt) {
@@ -965,7 +1057,9 @@ public:
         settings.dashDuration = DashDuration/rate;
         settings.heldDashDuration = HeldDashDuration/rate;
         settings.dashHasCooldown = false;
+        settings.directionalAirDash = true;
         settings.jumpTimeScale = MovementTimeScale*rate;
+        if (windLeft > 0 && !IsKeyDown(KEY_S)) settings.maxFallSpeed = WindGlideSpeed;
         settings.jumpBufferTime = 0.1f;
         settings.idleDashFacing = stage >= 0 ? attackFacing : 0;
         return settings;
@@ -973,8 +1067,10 @@ public:
 
     void update(Player& p, std::vector<Enemy>& enemies, float dt) override {
         deathAge = 0;
+        kickAge = std::min(RetreatBurstTime, kickAge+dt);
         if (dt > 0) releaseFrame = -1;
         const bool grounded = terrain().onGround(p);
+        if (grounded) p.airDashUsed = false;
         const float moveRate = actionRate(); // Used by shared movement just before update().
         if (!airborne && !grounded && moveRate > 1 && dt > 0) {
             // Shared movement applies a whole gravity step before moving. At 2x
@@ -1000,6 +1096,7 @@ public:
             p.dashTime *= moveRate/actionRate();
         }
         if (casting || updateStorm(p, enemies, canAttack, dt) || updateRainCast(p, enemies, canAttack, dt)) {
+            windEndPose = false;
             runX = p.position.x;
             runDistance = 0;
             if (dt > 0) advanceArrows(enemies, dt);
@@ -1051,8 +1148,12 @@ public:
         updateGuard(p, actionDt);
         if (running || (stage >= 0 && !dashShooting()) || retreatAge >= 0 || guardAge > 0) dashRecovery = 0;
         const bool playingLanding = landTime > 0 && !p.dodging();
+        // Only replace idle. Once interrupted, never resume halfway through the pose.
+        if (!canAttack || running || airborne || playingLanding || p.dodging() || dashFrame >= 0 ||
+            stage >= 0 || retreatAge >= 0 || guardAge > 0 || guardExit > 0 || hitTime > 0)
+            windEndPose = false;
         poseTime = !running && stage < 0 && grounded && !playingLanding && !p.staggered()
-            ? poseTime + actionDt : 0;
+            && !windEndPose ? poseTime + actionDt : 0;
         if (dt > 0) advanceArrows(enemies, dt);
     }
 
@@ -1068,6 +1169,8 @@ public:
         impacts.clear();
         skyAge = -1;
         windLeft = 0;
+        windEndAge = WindEndDuration;
+        windEndPose = false;
         windSteps.clear();
         windJumpAge = WindJumpTime;
         groundGusts.clear();
@@ -1082,6 +1185,8 @@ public:
         airborne = false;
         poseTime = landTime = retreatTime = 0;
         retreatAge = dashAge = -1;
+        kickAge = RetreatBurstTime;
+        dashAxis = {};
         dashFrame = -1;
         dashRecovery = guardAge = guardExit = hitTime = walkDistance = 0;
         seenBlocks = p.blockedHits;
@@ -1107,6 +1212,8 @@ public:
             return;
         }
         drawGroundGusts();
+        if (kickAge < RetreatTrailTime)
+            retreatTrail.draw(int(kickAge*FrameCount/RetreatTrailTime), retreatFacing, body);
         for (const WindStep& step : windSteps) {
             const int frame = std::min(FrameCount-1, int(step.age*FrameCount/WindRingTime));
             windRing.draw(frame, 1, {step.origin.x, step.origin.y, 192*SpriteScale, 128*SpriteScale},
@@ -1124,6 +1231,9 @@ public:
             sky.draw(skyFrame(skyAge), skyFacing, body);
         } else if (p.perfectTime > 0 || newBlock(p) || hitTime > 0 || guardAge > 0 || guardExit > 0) {
             drawGuard(p, body);
+        } else if (aerialDash() && (inDash() || dashShooting() ||
+                   (dashFrame >= 6 && airborne && stage < 0 && windJumpAge >= WindJumpTime))) {
+            drawAirDash(p);
         } else if (dashShooting()) {
             // The trail loops with movement, while the archer follows the attack clock.
             if (dashFrame >= 0) dashTrail.draw(dashFrame, dashFacing, body);
@@ -1155,14 +1265,27 @@ public:
             jump.draw(landTime > LandTime/2 ? 6 : 7, p.facing, body);
         } else if (running) {
             run.draw(stride(), runDirection, body);
+        } else if (windEndPose) {
+            // Brace, drop to one knee, rise, then lower the bow.
+            const int frame = windEndAge < .06f ? 6 : windEndAge < .18f ? 5 : windEndAge < .27f ? 6 : 7;
+            sky.draw(frame, p.facing, body);
         } else {
             idle.draw(int(poseTime*10)%FrameCount, p.facing, body);
         }
 
+        if (kickAge < RetreatBurstTime)
+            retreatBurst.draw(int(kickAge*FrameCount/RetreatBurstTime), retreatFacing,
+                              {kickPoint.x-size/2, kickPoint.y-size/2, size, size});
         drawVortex();
         drawRain();
         drawWind(p, body);
         for (const Arrow& arrow : arrows) {
+            if (arrow.kind == Shot::Retreat) {
+                const float angle = std::atan2(arrow.velocity.y, arrow.velocity.x)*RAD2DEG;
+                retreatArrow.draw(int(arrow.age*24)%FrameCount, 1, {arrow.tip.x,arrow.tip.y,64,32},
+                                  {63,16}, angle);
+                continue;
+            }
             if (arrow.kind == Shot::Blade) {
                 const float angle = std::atan2(arrow.velocity.y,arrow.velocity.x)*RAD2DEG;
                 DrawRing(arrow.tip, 8, 12, angle-74, angle+74, 12, {32,222,204,185});

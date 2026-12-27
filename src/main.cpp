@@ -250,14 +250,20 @@ void hurt(Player& p,int damage,bool standardGuard=true) {
     p.staggerTime=StaggerTime;
     p.hurtHits++;
 }
-void fall(Player& p,float dt,float gravity=510) {
+void fall(Player& p,float dt,float gravity=510,float maxFallSpeed=0) {
     p.verticalSpeed+=gravity*dt;
+    if(maxFallSpeed>0) p.verticalSpeed=std::min(p.verticalSpeed,maxFallSpeed);
     p.position.y=bound(p.position.y+p.verticalSpeed*dt,12,RestY);
     if(p.position.y>=RestY) p.verticalSpeed=0;
 }
 void movePlayer(Player& p,float dt,const MovementSettings& movement) {
     int direction=int(IsKeyDown(KEY_D))-int(IsKeyDown(KEY_A));
     bool wasDashing=p.dashTime>0;
+    const bool air=movement.directionalAirDash && p.position.y<RestY;
+    const bool freeAir=air && p.skills[Ultimate].left>0;
+    if(!air) p.airDashUsed=false;
+    if(!wasDashing) p.airDashDir={};
+    p.airDashStarted=false;
     p.staggerTime=std::max(0.f,p.staggerTime-dt);
     if(IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) p.guardTime+=dt;
     if(IsMouseButtonReleased(MOUSE_BUTTON_RIGHT)) p.guardTime=0;
@@ -266,13 +272,22 @@ void movePlayer(Player& p,float dt,const MovementSettings& movement) {
         p.parryTime=ParryWindow; p.stamina-=ParryCost;
     }
     p.blocking=IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && p.guardTime>=GuardHoldTime && p.stamina>=10;
-    if(IsKeyPressed(KEY_LEFT_SHIFT) && p.stamina>=movement.dashCost && (!movement.dashHasCooldown || p.dash.ready())) {
-        p.stamina-=movement.dashCost;
+    if(IsKeyPressed(KEY_LEFT_SHIFT) && (freeAir || ((!air || !p.airDashUsed) && p.stamina>=movement.dashCost))
+        && (!movement.dashHasCooldown || p.dash.ready())) {
+        if(!freeAir) p.stamina-=movement.dashCost;
         p.dashTime=movement.dashDuration;
         if(movement.dashHasCooldown) p.dash.start(movement.dashDuration);
         else if(direction) p.facing=direction;
         p.dashCanExtend=movement.heldDashDuration>movement.dashDuration;
         if(!direction && movement.idleDashFacing) p.facing=movement.idleDashFacing;
+        p.airDashDir={};
+        if(air) {
+            const int vertical=int(IsKeyDown(KEY_S))-int(IsKeyDown(KEY_W));
+            const float scale=direction && vertical ? .70710678f : 1.f;
+            p.airDashDir={scale*(direction || vertical ? direction : p.facing),scale*vertical};
+            p.airDashUsed=p.airDashStarted=true;
+            p.verticalSpeed=0;
+        }
     }
     if(p.dashCanExtend) {
         p.dashCanExtend=p.dodging() && IsKeyDown(KEY_LEFT_SHIFT);
@@ -291,6 +306,16 @@ void movePlayer(Player& p,float dt,const MovementSettings& movement) {
     p.attackQueued=p.staggered() && p.attackPressed;
     if(p.staggered()) { direction=0; p.attackPressed=false; }
     if(!wasDashing && direction) p.facing=direction;
+    if(p.airDashing()) {
+        // W/S steer the launch instead of queuing a jump or fast fall.
+        p.jumpBuffer=0;
+        float distance=movement.dashSpeed*std::min(dt,p.dashTime);
+        p.position.x=bound(p.position.x+p.airDashDir.x*distance,Left,Right);
+        p.position.y=bound(p.position.y+p.airDashDir.y*distance,12,RestY);
+        p.dashTime=std::max(0.f,p.dashTime-dt);
+        p.invulnerable=std::max(0.f,p.invulnerable-dt);
+        return;
+    }
     const bool jumpPressed=!p.staggered() && (IsKeyPressed(KEY_SPACE)||IsKeyPressed(KEY_W));
     p.jumpBuffer=p.staggered()?0.f:std::max(0.f,p.jumpBuffer-dt);
     if(jumpPressed) p.jumpBuffer=movement.jumpBufferTime;
@@ -302,7 +327,7 @@ void movePlayer(Player& p,float dt,const MovementSettings& movement) {
             p.verticalSpeed=jumpSpeed;
             p.jumpBuffer=0;
         }
-        fall(p,dt,gravity);
+        fall(p,dt,gravity,movement.maxFallSpeed);
         if(!grounded && p.position.y>=RestY && p.jumpBuffer>0) {
             p.verticalSpeed=jumpSpeed;
             p.jumpBuffer=0;
@@ -825,6 +850,8 @@ int main(int argc,char** argv) {
             if(!next || next==factory) continue;    // Empty slot or already playing this hero
             factory=next;
             arena.player.dashTime=0;                // A dash does not carry over to the new hero
+            arena.player.airDashDir={};
+            arena.player.airDashUsed=false;
             arena.player.dashCanExtend=false;
             arena.player.jumpBuffer=0;
             for(Cooldown& c:arena.player.skills) c=Cooldown{};  // Nor do the old hero's cooldowns

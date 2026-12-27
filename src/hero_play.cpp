@@ -116,7 +116,11 @@ void HeroPlay::move(float dt) {
     const Vector2 pier{ViewWidth/2, standing ? PierY : PierY - 100};
     player.position = pier;
     const bool wasDashing = player.dashTime > 0;
-    heroMove(player, dt, hero->movementSettings());
+    MovementSettings movement = hero->movementSettings();
+    // Apply the fall limit only after accounting for this level's gravity.
+    const float maxFallSpeed = movement.maxFallSpeed;
+    movement.maxFallSpeed = 0;
+    heroMove(player, dt, movement);
     if (standing && player.verticalSpeed < 0) playSfx(Sfx::Jump);
     if (!hero->customCombatSounds()) {
         if (!wasDashing && player.dashTime > 0) playSfx(Sfx::Dash);
@@ -124,16 +128,24 @@ void HeroPlay::move(float dt) {
     }
     float dx = player.position.x - pier.x, dy = player.position.y - pier.y;
     if (dt > 0) {
-        if (standing && player.verticalSpeed == 0) {        // Nothing holds it up when the tile ends
+        if (player.airDashing()) {
+            // The dash supplies both axes. Still resolve walls and ceilings below.
+            if (standing && dy == 0) dy = .02f;
+        } else if (standing && player.verticalSpeed == 0) {        // Nothing holds it up when the tile ends
             player.verticalSpeed = level.pull()*dt;
             dy = player.verticalSpeed*dt;
         } else if (level.gravity != 100) {                  // The shared movement fell with the pier's gravity
-            const float jump = hero->movementSettings().jumpTimeScale;
+            const float jump = movement.jumpTimeScale;
             const float extra = (IsKeyDown(KEY_S) ? 1000 : BodyGravity)*jump*jump*(level.gravity - 100)/100*dt;
             player.verticalSpeed += extra;
             dy += extra*dt;
         }
-        if (player.dodging()) speed = dx/dt;
+        if (!player.airDashing() && maxFallSpeed > 0 && player.verticalSpeed > maxFallSpeed) {
+            player.verticalSpeed = maxFallSpeed;
+            dy = maxFallSpeed*dt;
+        }
+        if (player.airDashing()) speed = 0;
+        else if (player.dodging()) speed = dx/dt;
         else {
             speed = approachSpeed(speed, dx/dt*ground.speed/100, ground.friction, dt);
             dx = speed*dt;

@@ -23,6 +23,8 @@ struct MovementSettings {
     float jumpTimeScale = 1;
     float jumpBufferTime = 0;
     int idleDashFacing = 0;    // Optional facing override when no direction is held.
+    bool directionalAirDash = false;
+    float maxFallSpeed = 0; // Zero leaves gravity unrestricted.
 };
 
 // World clock and stateless drawing hooks survive training hero switches.
@@ -57,6 +59,9 @@ struct Player {
     bool attackPressed = false; // LMB pressed this frame, or during a stagger that has just ended
     bool attackQueued = false;  // LMB pressed during a stagger (main.cpp only)
     bool dashCanExtend = false; // The original Shift press is still held during a short dash.
+    bool airDashUsed = false, airDashStarted = false;
+    Vector2 airDashDir{};
+    bool airDashing() const { return airDashDir.x != 0 || airDashDir.y != 0; }
     float jumpBuffer = 0;      // Time left to use a jump press on landing
     float deadTime = 0;     // Time since this player died
     float shadow = 1;       // How visible the shadow on the ground is, 0..1
