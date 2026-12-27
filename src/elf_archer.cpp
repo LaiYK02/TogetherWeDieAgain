@@ -11,6 +11,10 @@ constexpr float FootOffset = 22;
 constexpr float EnemyHalfWidth = 9, EnemyHeight = 36;
 constexpr float MovementTimeScale = 1.2f;
 constexpr float ComboWindow = 0.4f, LandTime = 0.10f;
+// A normal jump rises about 48 units. A long, slow F glide is still a soft landing.
+constexpr float HighDrop = 64, FreeFallSpeed = 180, HeavyImpactSpeed = 260;
+constexpr float FreeFallLoop = .56f, HeavyLandTime = .48f;
+constexpr float HeavyLandCuts[] = {.04f, .09f, .15f, .23f, .31f, .38f, .44f};
 constexpr float ArrowSpeed = 360, ArrowRadius = 2, AirShotAngle = 15, GroundShotGravity = 18;
 constexpr float RetreatDuration = 0.20f/MovementTimeScale, RetreatSpeed = 60/RetreatDuration;
 constexpr float RetreatLift = 96*MovementTimeScale, RetreatCooldown = 6;
@@ -59,14 +63,17 @@ constexpr float WindJumpTime = .24f, WindRingTime = .36f;
 
 // R: animation time follows WindTempo, but the vortex and cooldown use game seconds.
 constexpr float StormFire = .50f, StormRecovery = .84f, StormCooldown = 18;
-constexpr float StormRadius = 68, StormPull = 116, StormGrowth = 1.4f;
-constexpr int StormSeconds = 4, StormImpact = 40, StormTick = 15, StormBurst = 60;
+constexpr float StormRadius = 68, StormPull = 220, StormGrowth = 1.4f;
+constexpr float StormPullRange = 2.f; // Multiple of the damaging radius, including F's growth.
+constexpr int StormSeconds = 4, StormTicks = 8;
+constexpr float StormInterval = float(StormSeconds)/StormTicks;
+constexpr int StormImpact = 60, StormTick = 20, StormBurst = 80;
 constexpr int BladeDamage = 18;
 constexpr float BurstTime = .32f;
 
-constexpr float RainCooldown = 10, RainRecovery = .78f, RainInterval = .2f;
+constexpr int RainTicksPerShot = 8, RainDamage = 10;
+constexpr float RainCooldown = 10, RainRecovery = .78f, RainInterval = 1.f/RainTicksPerShot;
 constexpr float RainRadius = 76, RainGrowth = 1.4f, RainSlow = .70f;
-constexpr int RainDamage = 8;
 constexpr float RainFade = .12f;
 constexpr float RainCuts[] = {.08f,.20f,.28f,.39f,.47f,.58f,.69f};
 
@@ -223,6 +230,7 @@ bool clipAxis(float start, float end, float low, float high, float& enter, float
 
 class ElfArcher final : public Character {
     SpriteSheet idle{"idle.png"}, run{"run.png"}, jump{"jump.png"};
+    SpriteSheet freeFall{"free_fall.png"}, heavyLand{"heavy_land.png"};
     SpriteSheet jumpGust{"jump_takeoff.png"}, landGust{"jump_land.png"};
     SpriteSheet hurtPose{"hurt.png"}, deathPose{"death.png"};
     SpriteSheet first{"attack1.png"}, second{"attack2.png"};
@@ -239,6 +247,7 @@ class ElfArcher final : public Character {
     SpriteSheet arrowHit{"arrow_hit.png"}, arrowGround{"arrow_ground.png"};
     SpriteSheet sky{"ultimate.png"}, skyArrow{"ultimate_arrow.png"};
     SpriteSheet aura{"ultimate_aura.png"}, bind{"ultimate_bind.png"};
+    SpriteSheet skyEnd{"ultimate_end.png"}, auraEnd{"ultimate_aura_end.png"}, bindEnd{"ultimate_bind_end.png"};
     SpriteSheet windJump{"wind_jump.png"}, windRing{"wind_jump_ring.png"};
     SpriteSheet stormCast{"skill_r.png"}, stormArrow{"skill_r_arrow.png"};
     SpriteSheet tornado{"skill_r_tornado.png", 2*FrameCount}; // 8 looping, then 8 bursting
@@ -251,7 +260,8 @@ class ElfArcher final : public Character {
         Vector2 origin{}, center{};
         int facing = 1, shots = 0, nextTick = 1;
         float age = 0, retarget = 0, flight[3]{};
-        float duration() const { return shots*5*RainInterval; }
+        int ticks() const { return shots*RainTicksPerShot; }
+        float duration() const { return ticks()*RainInterval; }
     } rain;
     float rainRadius() const { return RainRadius*(windLeft > 0 ? RainGrowth : 1); }
 
@@ -272,6 +282,9 @@ class ElfArcher final : public Character {
     float windLeft = 0;
     float windEndAge = WindEndDuration;
     bool windEndPose = false;
+    int windEndFrame() const {
+        return std::min(FrameCount-1, int((windEndAge+TimeEpsilon)*FrameCount/WindEndDuration));
+    }
     float actionRate() const { return windLeft > 0 ? WindTempo : 1.f; }
     int pulsesLeft = 0;
     struct WindTarget { float x = 0, feet = 0; bool alive = false; };
@@ -289,6 +302,7 @@ class ElfArcher final : public Character {
     Vector2 lastGround{};
     bool haveGround = false;
     float fallSpeed = 0, fallAcceleration = 0, lastAirY = 0;
+    float apexY = 0, freeFallAge = -1, heavyLandAge = -1;
 
     int stage = -1, attackFacing = 1, retreatFacing = 1;
     int releaseFrame = -1;
@@ -601,7 +615,7 @@ class ElfArcher final : public Character {
         if (!rain.shots || dt <= 0) return;
         for (int i = 0; i < rain.shots; ++i) rain.flight[i] += dt*actionRate();
         rain.age += dt;
-        if (rain.nextTick > rain.shots*5) {
+        if (rain.nextTick > rain.ticks()) {
             if (rain.age >= rain.duration()+RainFade) rain.shots = 0;
             return;
         }
@@ -613,9 +627,9 @@ class ElfArcher final : public Character {
             }
         }
         if (rain.age < 0) return;
-        // Each arrow already launched contributes five waves, even if interrupted.
+        // Each arrow already launched contributes one second of rain, even if interrupted.
         int damage = 0;
-        while (rain.nextTick <= rain.shots*5 && rain.age+TimeEpsilon >= rain.nextTick*RainInterval) {
+        while (rain.nextTick <= rain.ticks() && rain.age+TimeEpsilon >= rain.nextTick*RainInterval) {
             damage += RainDamage;
             ++rain.nextTick;
         }
@@ -684,7 +698,7 @@ class ElfArcher final : public Character {
         const float before = vortex.age;
         vortex.age += dt;
         if (vortex.age >= StormSeconds+BurstTime) { vortex.age = -1; return; }
-        if (vortex.nextTick > StormSeconds) return;
+        if (vortex.nextTick > StormTicks) return;
 
         const Vector2 eye = vortex.center;
         const float radius = vortex.radius();
@@ -701,16 +715,16 @@ class ElfArcher final : public Character {
         }
 
         int damage = 0;
-        while (vortex.nextTick <= StormSeconds && vortex.age+TimeEpsilon >= vortex.nextTick) {
+        while (vortex.nextTick <= StormTicks && vortex.age+TimeEpsilon >= vortex.nextTick*StormInterval) {
             damage += StormTick;
-            if (vortex.nextTick == StormSeconds) damage += StormBurst;
+            if (vortex.nextTick == StormTicks) damage += StormBurst;
             ++vortex.nextTick;
         }
         const float pull = StormPull*std::min(dt, std::max(0.f, StormSeconds-before));
         pulled.clear();
         for (size_t i = 0; i < enemies.size(); ++i) {
             const Enemy& e = enemies[i];
-            if (e.hp <= 0 || std::abs(eye.x-e.x) > radius) continue;
+            if (e.hp <= 0 || std::abs(eye.x-e.x) > radius*StormPullRange) continue;
             const float y = terrain().enemyY(i);
             if (std::abs(y-eye.y) > EnemyHeight || !terrain().canHit(eye, i, EnemyHeight)) continue;
             pulled.push_back(i);
@@ -720,7 +734,7 @@ class ElfArcher final : public Character {
             return enemies[a].x < enemies[b].x;
         });
         const float mid = (float(pulled.size())-1)*.5f;
-        const float spacing = std::min(25.f, radius*.34f/std::max(.5f,mid));
+        const float spacing = std::min(12.f, radius*.25f/std::max(.5f,mid));
         for (size_t slot = 0; slot < pulled.size(); ++slot) {
             const size_t i = pulled[slot];
             Enemy& e = enemies[i];
@@ -728,9 +742,10 @@ class ElfArcher final : public Character {
             const float step = std::max(-pull, std::min(pull, dx));
             e.x = terrain().reach({e.x,terrain().enemyY(i)}, e.x+step);
             e.windup = 0;
-            if (vortex.nextTick <= StormSeconds)
+            if (vortex.nextTick <= StormTicks)
                 e.forcedMoveTime = std::max(e.forcedMoveTime, .06f);
-            e.hp = std::max(0,e.hp-damage);
+            // The outer current draws enemies in without damaging them until they enter.
+            if (std::abs(e.x-eye.x) <= radius) e.hp = std::max(0,e.hp-damage);
         }
     }
 
@@ -773,26 +788,48 @@ class ElfArcher final : public Character {
         return true;
     }
 
-    void updateGroundGusts(const Player& p, bool grounded, float dt) {
+    void updateFall(const Player& p, bool grounded, float dt) {
         if (dt <= 0) return;
+        landTime = std::max(0.f, landTime-dt*actionRate());
+        if (heavyLandAge >= 0) {
+            heavyLandAge += dt;
+            if (heavyLandAge+TimeEpsilon >= HeavyLandTime) heavyLandAge = -1;
+        }
         for (GroundGust& gust : groundGusts) gust.age += dt;
         groundGusts.erase(std::remove_if(groundGusts.begin(), groundGusts.end(), [](const GroundGust& gust) {
             return gust.age >= gust.duration();
         }), groundGusts.end());
 
         if (grounded) {
+            freeFallAge = -1;
             lastGround = {p.position.x, p.position.y + FootOffset};
             haveGround = true;
             if (airborne) {
                 // Both controllers zero speed on contact. Extrapolate through
                 // the remaining distance, not a full frame past the platform.
                 const float drop = std::max(0.f, p.position.y-lastAirY);
-                const float speed = p.airDashing() ? p.airDashDir.y*movementSettings().dashSpeed
+                const bool dive = p.airDashing() && p.airDashDir.y > 0;
+                float speed = dive ? p.airDashDir.y*movementSettings().dashSpeed
                     : std::sqrt(fallSpeed*fallSpeed + 2*fallAcceleration*drop);
-                const float strength = std::max(0.f, std::min(1.f, (speed-80)/320));
+                if (!dive && windLeft > 0 && !IsKeyDown(KEY_S)) speed = std::min(speed, WindGlideSpeed);
+                const bool heavy = dive || (p.position.y-apexY >= HighDrop && speed >= HeavyImpactSpeed);
+                heavyLandAge = heavy ? 0.f : -1.f;
+                landTime = heavy ? 0.f : LandTime;
+                const float strength = heavy ? 1.f : std::max(0.f, std::min(1.f, (speed-80)/320));
                 groundGusts.push_back({lastGround, true, strength});
             }
-        } else if (!airborne && p.verticalSpeed < 0 && retreatAge < 0) {
+        } else {
+            // Preview the drop below the boots so the loop can start before the
+            // last few frames. Only the actual distance counts on touchdown.
+            if (!airborne) apexY = haveGround ? lastGround.y-FootOffset : p.position.y;
+            if (p.verticalSpeed < 0 || p.position.y < apexY) apexY = p.position.y;
+            const Vector2 feet{p.position.x, p.position.y+FootOffset};
+            if (p.verticalSpeed >= FreeFallSpeed && !p.airDashing() &&
+                (p.position.y-apexY >= HighDrop || terrain().floorBelow(feet)-FootOffset-apexY >= HighDrop))
+                freeFallAge = freeFallAge < 0 ? 0.f : freeFallAge+dt;
+            else freeFallAge = -1;
+        }
+        if (!grounded && !airborne && p.verticalSpeed < 0 && retreatAge < 0) {
             // Use the launch surface, not the already rising body. Ignore walking
             // off a ledge and keep F's midair steps on their own ring animation.
             if (haveGround) groundGusts.push_back({lastGround, false, 1});
@@ -848,7 +885,21 @@ class ElfArcher final : public Character {
             }
             --pulsesLeft;
         }
-        if (windLeft <= 0) return;
+        if (windLeft <= 0) {
+            if (windEndAge >= WindEndDuration) {
+                boundEnemies.clear();
+                return;
+            }
+            // Only the enemies bound at expiry shed wind. Follow moving targets
+            // and finish at the last known position if the final pulse kills one.
+            for (size_t i = 0; i < std::min(boundEnemies.size(), enemies.size()); ++i) {
+                WindTarget& target = boundEnemies[i];
+                if (!target.alive || enemies[i].hp <= 0) continue;
+                target.x = enemies[i].x;
+                target.feet = terrain().enemyY(i) + FootOffset;
+            }
+            return;
+        }
         p.stamina = std::min(100.f, p.stamina+WindStamina*dt);
         // The shared controller consumes a grounded jump first. In the air
         // consume each buffered press once, including presses during hit stop.
@@ -875,21 +926,15 @@ class ElfArcher final : public Character {
     }
 
     void drawWind(const Player& p, Rectangle body) const {
-        if (p.hp <= 0) return;
-        if (windLeft <= 0) {
-            // Let the last gust dissipate without extending the buff or enemy binds.
-            if (windEndAge < WindEndDuration) {
-                const float t = windEndAge/WindEndDuration;
-                body.y -= 10*t;
-                aura.draw(int(windEndAge*14)%FrameCount, 1, body, {0,0}, 0, Fade(WHITE, 1-t));
-            }
-            return;
-        }
+        const bool ending = windLeft <= 0;
+        if (p.hp <= 0 || (ending && windEndAge >= WindEndDuration)) return;
         const float age = (WindDuration-windLeft)*WindTempo;
-        const int frame = int(age*14)%FrameCount;
+        const int frame = ending ? windEndFrame() : int(age*14)%FrameCount;
+        const SpriteSheet& bindings = ending ? bindEnd : bind;
         for (const WindTarget& target : boundEnemies)
-            if (target.alive) bind.draw(frame, 1, {target.x-body.width/2, target.feet-FootRow*SpriteScale, body.width, body.height});
-        aura.draw(frame, 1, body);
+            if (target.alive) bindings.draw(frame, 1, {target.x-body.width/2, target.feet-FootRow*SpriteScale, body.width, body.height});
+        (ending ? auraEnd : aura).draw(frame, 1, body);
+        if (ending) return;
         // Fly independently from the release point, including if the archer moves.
         if (age < .65f) {
             constexpr float angle = 66, speed = 500;
@@ -1081,8 +1126,7 @@ public:
             if (gravityStep > 0 && gravityStep < launch/2)
                 p.verticalSpeed -= .5f*(1-1/moveRate)*gravityStep*launch/(launch-gravityStep);
         }
-        updateGroundGusts(p, grounded, dt);
-        landTime = grounded && airborne ? LandTime : std::max(0.f, landTime - dt*moveRate);
+        updateFall(p, grounded, dt);
         airborne = !grounded;
         const bool canAttack = !p.staggered() && !p.blocking
             && p.parryTime <= 0 && p.perfectTime <= 0;
@@ -1096,6 +1140,7 @@ public:
             p.dashTime *= moveRate/actionRate();
         }
         if (casting || updateStorm(p, enemies, canAttack, dt) || updateRainCast(p, enemies, canAttack, dt)) {
+            heavyLandAge = -1;
             windEndPose = false;
             runX = p.position.x;
             runDistance = 0;
@@ -1144,10 +1189,15 @@ public:
             }
         }
 
-        if (stage >= 0 && retreatTime <= 0) retreatAge = -1;
+        if ((stage >= 0 || freeFallAge >= 0 || heavyLandAge >= 0) && retreatTime <= 0) retreatAge = -1;
         updateGuard(p, actionDt);
         if (running || (stage >= 0 && !dashShooting()) || retreatAge >= 0 || guardAge > 0) dashRecovery = 0;
-        const bool playingLanding = landTime > 0 && !p.dodging();
+        // A dive may still have dodge time left on impact. Keep its protection
+        // while letting any new action cancel the landing pose permanently.
+        if (airborne || running || !canAttack || stage >= 0 || retreatAge >= 0 ||
+            (p.dodging() && !p.airDashing()) || guardAge > 0 || hitTime > 0)
+            heavyLandAge = -1;
+        const bool playingLanding = heavyLandAge >= 0 || (landTime > 0 && !p.dodging());
         // Only replace idle. Once interrupted, never resume halfway through the pose.
         if (!canAttack || running || airborne || playingLanding || p.dodging() || dashFrame >= 0 ||
             stage >= 0 || retreatAge >= 0 || guardAge > 0 || guardExit > 0 || hitTime > 0)
@@ -1176,6 +1226,7 @@ public:
         groundGusts.clear();
         haveGround = false;
         fallSpeed = fallAcceleration = lastAirY = 0;
+        freeFallAge = heavyLandAge = -1;
         pulsesLeft = 0;
         boundEnemies.clear();
         stage = -1;
@@ -1254,11 +1305,15 @@ public:
             } else {
                 (stage == 0 ? first : second).draw(frame, attackFacing, body);
             }
+        } else if (airborne && freeFallAge >= 0 && p.verticalSpeed > 0) {
+            freeFall.draw(int((freeFallAge+TimeEpsilon)*FrameCount/FreeFallLoop)%FrameCount, p.facing, body);
         } else if (airborne && windJumpAge < WindJumpTime) {
             const int frame = std::min(FrameCount-1, int(windJumpAge*FrameCount/WindJumpTime));
             windJump.draw(frame, p.facing, body);
         } else if (airborne) {
             jump.draw(jumpFrame(p.verticalSpeed/(MovementTimeScale*actionRate())), p.facing, body);
+        } else if (heavyLandAge >= 0) {
+            heavyLand.draw(reactionFrame(heavyLandAge, HeavyLandCuts), p.facing, body);
         } else if (dashFrame >= 6 && !running) {
             dash.draw(dashFrame, dashFacing, body);
         } else if (landTime > 0 && !p.dodging()) {
@@ -1266,9 +1321,7 @@ public:
         } else if (running) {
             run.draw(stride(), runDirection, body);
         } else if (windEndPose) {
-            // Brace, drop to one knee, rise, then lower the bow.
-            const int frame = windEndAge < .06f ? 6 : windEndAge < .18f ? 5 : windEndAge < .27f ? 6 : 7;
-            sky.draw(frame, p.facing, body);
+            skyEnd.draw(windEndFrame(), p.facing, body);
         } else {
             idle.draw(int(poseTime*10)%FrameCount, p.facing, body);
         }
